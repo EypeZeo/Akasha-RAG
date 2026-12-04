@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.2](https://github.com/EypeZeo/Akasha-RAG/compare/v1.3.1...v1.3.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* complete YouTube archive downloads ([#93](https://github.com/EypeZeo/Akasha-RAG/issues/93)) ([b4fad94](https://github.com/EypeZeo/Akasha-RAG/commit/b4fad94fb963ca659e0044f31e58ba18bb6fa5cc))
+
 ## [1.3.1](https://github.com/EypeZeo/Akasha-RAG/compare/v1.3.0...v1.3.1) (2026-11-26)
 
 
