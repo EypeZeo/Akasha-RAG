@@ -7,6 +7,7 @@ import SourcesStudio from '../components/SourcesStudio';
 import DeveloperPanel from '../components/DeveloperPanel';
 import { useI18n } from '../i18n';
 import * as api from '../api';
+import { PLATFORM_ORDER, platformIcon } from '../components/platformMeta';
 import { useWorkspaceStore } from '../store/workspace';
 import {
   useLocalStorageSetting,
@@ -224,15 +225,11 @@ export default function Workspace({ onLogout, onAccountsChanged, theme, onThemeC
               <span>{t('notLoggedIn')}</span>
             ) : (
               <>
-               <span>{t('loggedInPlatforms', { count: loggedPlatforms.length, total: 3 })}</span>
+               <span>{t('loggedInPlatforms', { count: loggedPlatforms.length, total: PLATFORM_ORDER.length })}</span>
                 {loggedPlatforms.map(platform => (
                   <img
                     key={platform.platform}
-                    src={platform.platform === 'bilibili'
-                      ? '/platform-icons/bilibili.svg'
-                      : platform.platform === 'zhihu'
-                      ? '/platform-icons/zhihu.svg'
-                      : '/platform-icons/douyin.svg'}
+                    src={platformIcon(platform.platform) ?? ''}
                     alt={platform.name}
                     className="w-3.5 h-3.5 object-contain"
                   />
@@ -353,6 +350,7 @@ export default function Workspace({ onLogout, onAccountsChanged, theme, onThemeC
           setShowLoginModal(true);
         }}
         onAccountsChanged={handleAccountsChanged}
+        onPackageImported={() => setStatsRefreshKey(key => key + 1)}
         accountRefreshKey={accountRefreshKey}
       />
       {showLogoutConfirm && (

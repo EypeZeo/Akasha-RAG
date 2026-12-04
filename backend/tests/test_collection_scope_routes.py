@@ -248,7 +248,7 @@ def test_selected_ids_are_bounded_in_count_and_item_length(env, endpoint):
 
 @pytest.mark.parametrize("endpoint", ENDPOINTS)
 def test_an_unknown_platform_is_a_422_everywhere(env, endpoint):
-    assert call(env, endpoint, "youtube").status_code == 422
+    assert call(env, endpoint, "xiaohongshu").status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -282,7 +282,7 @@ def test_single_export_rejects_ambiguous_platform_and_runs_outside_event_loop(en
     assert response.text == "douyin"
     assert "filename*=UTF-8''shared.md" in response.headers["content-disposition"]
     assert env.client.get(f"/api/knowledge/export/{LONG}").status_code == 422
-    assert env.client.get("/api/knowledge/export/shared", params={"platform": "youtube"}).status_code == 422
+    assert env.client.get("/api/knowledge/export/shared", params={"platform": "xiaohongshu"}).status_code == 422
 
 
 def test_single_export_failure_is_not_a_successful_document_download(env, monkeypatch):

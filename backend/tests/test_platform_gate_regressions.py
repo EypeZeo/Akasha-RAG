@@ -223,8 +223,12 @@ def test_registered_platforms_declare_their_real_capabilities():
     assert platform_supports("bilibili", CAPABILITY_SUBTITLE) is True
     assert platform_supports("bilibili", CAPABILITY_AUDIO_ASR) is True
     assert platform_supports("bilibili", CAPABILITY_NOTE_OCR) is False
+    # YouTube 支持字幕与音频转写。
+    assert platform_supports("youtube", CAPABILITY_SUBTITLE) is True
+    assert platform_supports("youtube", CAPABILITY_AUDIO_ASR) is True
+    assert platform_supports("youtube", CAPABILITY_NOTE_OCR) is False
     # 只登记真实存在的平台。
-    assert set(supported_platforms()) == {"douyin", "bilibili", "zhihu"} == set(PLATFORMS)
+    assert set(supported_platforms()) == {"douyin", "bilibili", "zhihu", "youtube"} == set(PLATFORMS)
 
 
 # ---------------------------------------------------------------------------

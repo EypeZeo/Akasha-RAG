@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import * as api from '../api';
+import { PLATFORM_LABEL_KEYS, PLATFORM_ORDER, platformIcon, platformLabelKey } from './platformMeta';
 import BuildConfirmModal from './BuildConfirmModal';
 import ExportModal from './ExportModal';
 import ExportProgressCard from './ExportProgressCard';
@@ -81,6 +82,33 @@ const rowKey = (row: CollectionIdentity) => JSON.stringify([row.owner, row.id]);
 /** 对这一行发起请求时该带的平台：行自己的平台优先，合成行才用当前视图。 */
 const requestPlatform = (row: CollectionIdentity, view: string) => row.owner || view;
 
+//: 列表行里平台徽标的配色。未知平台走灰色兜底（不要默认成抖音）。
+const PLATFORM_BADGE_CLASS: Record<string, string> = {
+  douyin: 'bg-black/5 text-[var(--color-ink-soft)] border border-black/10',
+  bilibili: 'bg-pink-50 text-pink-600 border border-pink-200/60',
+  zhihu: 'bg-blue-50 text-blue-700 border border-blue-200/60',
+  youtube: 'bg-red-50 text-red-600 border border-red-200/60',
+};
+
+/** 作品链接兜底：只有"平台事实"里的模板才构造，绝不拼一个别的平台的地址。 */
+function platformUrl(platform: string | undefined, itemId: string): string {
+  switch (platform) {
+    case 'bilibili': return `https://www.bilibili.com/video/${itemId}`;
+    case 'zhihu': return `https://www.zhihu.com/search?q=${encodeURIComponent(itemId)}`;
+    case 'youtube': return `https://www.youtube.com/watch?v=${itemId}`;
+    case 'douyin': return `https://www.douyin.com/video/${itemId}`;
+    default: return '';
+  }
+}
+
+//: 平台过滤标签的选中态强调色。与图标一样只在这里声明一次。
+const PLATFORM_ACTIVE_TEXT: Record<api.PlatformKind, string> = {
+  douyin: 'text-accent',
+  bilibili: 'text-pink-600',
+  zhihu: 'text-blue-700',
+  youtube: 'text-red-600',
+};
+
 export default function SourcesPanel({
   onBuildDone,
   selectedId,
@@ -122,6 +150,8 @@ export default function SourcesPanel({
 
   // 展开收藏夹与分页。展开的是一个（所属平台, 远端 ID）身份，不是裸 ID；在与它不兼容的平台视图下它算"没展开"。
   const [expandedRow, setExpandedRow] = useState<CollectionIdentity | null>(null);
+  // 正在归档的内容项 id（同一时刻只允许一个：归档是重 IO）
+  const [archivingId, setArchivingId] = useState<number | null>(null);
   const expanded = compatible(expandedRow, platformFilter) ? expandedRow : null;
   const expandedId = expanded?.id ?? null;
   const [loadingVideos, setLoadingVideos] = useState(false);
@@ -546,7 +576,7 @@ export default function SourcesPanel({
     }
   };
 
-  const handlePlatformChange = (newPlatform: 'all' | 'douyin' | 'bilibili' | 'zhihu') => {
+  const handlePlatformChange = (newPlatform: api.Platform) => {
     if (newPlatform === currentPlatform()) {
       // 点当前平台 = 显式刷新（AC2 的第三个复位来源）：store 值没变、平台 effect 不会触发，所以这里自己刷，
       // 并回到第 1 页。
@@ -639,6 +669,27 @@ export default function SourcesPanel({
     } catch (e: any) {
       console.error('Delete ingested data failed:', e);
       notify(t('operationFailed'));
+    }
+  };
+
+  const handleArchive = async (video: api.VideoItem) => {
+    setArchivingId(video.id);
+    try {
+      const result = await api.archiveContentItem(video.id);
+      if (result.success) {
+        const anchor = document.createElement('a');
+        anchor.href = api.archivedVideoDownloadUrl(video.id);
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } else {
+        notify(result.error || t('operationFailed'));
+      }
+    } catch (error) {
+      console.error('Archive video failed:', error);
+      notify(t('operationFailed'));
+    } finally {
+      setArchivingId(null);
     }
   };
 
@@ -935,7 +986,7 @@ export default function SourcesPanel({
         <hr className="border-[var(--color-border)]" />
 
         {/* Platform Filter Tabs */}
-        <div className="flex items-center gap-1 p-1 bg-black/[0.03] rounded-xl text-xs">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-black/[0.03] rounded-xl text-xs">
           <button
             type="button"
             onClick={() => handlePlatformChange('all')}
@@ -947,42 +998,21 @@ export default function SourcesPanel({
           >
             {t('platformAll')}
           </button>
-          <button
-            type="button"
-            onClick={() => handlePlatformChange('douyin')}
-            className={`flex-1 py-1 px-1.5 rounded-lg font-semibold transition-all cursor-pointer text-center flex items-center justify-center gap-1.5 ${
-              platformFilter === 'douyin'
-                ? 'bg-white shadow-2xs text-accent'
-                : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
-            }`}
-          >
-            <img src="/platform-icons/douyin.svg" alt="" className="w-3.5 h-3.5 object-contain shrink-0" />
-            <span>{t('platformDouyin')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handlePlatformChange('bilibili')}
-            className={`flex-1 py-1 px-1.5 rounded-lg font-semibold transition-all cursor-pointer text-center flex items-center justify-center gap-1.5 ${
-              platformFilter === 'bilibili'
-                ? 'bg-white shadow-2xs text-pink-600'
-                : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
-            }`}
-          >
-            <img src="/platform-icons/bilibili.svg" alt="" className="w-3.5 h-3.5 object-contain shrink-0" />
-            <span>{t('platformBilibili')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handlePlatformChange('zhihu')}
-            className={`flex-1 py-1 px-1.5 rounded-lg font-semibold transition-all cursor-pointer text-center flex items-center justify-center gap-1.5 ${
-              platformFilter === 'zhihu'
-                ? 'bg-white shadow-2xs text-blue-700'
-                : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
-            }`}
-          >
-            <img src="/platform-icons/zhihu.svg" alt="" className="w-3.5 h-3.5 object-contain shrink-0" />
-            <span>{t('platformZhihu')}</span>
-          </button>
+          {PLATFORM_ORDER.map((id) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => handlePlatformChange(id)}
+              className={`flex-1 min-w-[64px] py-1 px-1.5 rounded-lg font-semibold transition-all cursor-pointer text-center flex items-center justify-center gap-1.5 ${
+                platformFilter === id
+                  ? `bg-white shadow-2xs ${PLATFORM_ACTIVE_TEXT[id]}`
+                  : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
+              }`}
+            >
+              <img src={platformIcon(id) ?? ''} alt="" className="w-3.5 h-3.5 object-contain shrink-0" />
+              <span>{t(PLATFORM_LABEL_KEYS[id])}</span>
+            </button>
+          ))}
         </div>
 
         {/* Collections */}
@@ -1167,14 +1197,14 @@ export default function SourcesPanel({
                               {/* 平台微标 */}
                               <span
                                 className={`text-[9px] px-1.5 py-0.2 rounded font-semibold flex-shrink-0 select-none ${
-                                  v.platform === 'bilibili'
-                                    ? 'bg-pink-50 text-pink-600 border border-pink-200/60'
-                                   : v.platform === 'zhihu'
-                                   ? 'bg-blue-50 text-blue-700 border border-blue-200/60'
-                                   : 'bg-black/5 text-[var(--color-ink-soft)] border border-black/10'
+                                  PLATFORM_BADGE_CLASS[v.platform as api.PlatformKind]
+                                    || 'bg-black/5 text-[var(--color-ink-soft)] border border-black/10'
                                 }`}
                               >
-                                 {v.platform === 'bilibili' ? t('platformBilibili') : v.platform === 'zhihu' ? t('platformZhihu') : t('platformDouyin')}
+                                 {(() => {
+                                   const key = platformLabelKey(v.platform);
+                                   return key ? t(key) : (v.platform || '');
+                                 })()}
                               </span>
 
                               {/* 视频/图文微标 */}
@@ -1190,15 +1220,29 @@ export default function SourcesPanel({
                               </span>
 
                               <a
-                                 href={v.url || (v.platform === 'bilibili' ? `https://www.bilibili.com/video/${v.platform_item_id}` : v.platform === 'zhihu' ? `https://www.zhihu.com/search?q=${encodeURIComponent(v.platform_item_id)}` : `https://www.douyin.com/video/${v.platform_item_id}`)}
+                                 href={v.url || platformUrl(v.platform, v.platform_item_id)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="text-[var(--color-ink)] hover:text-accent truncate flex-1 font-normal hover:underline transition-colors flex items-center gap-1 group/title"
-                                 title={`${v.platform === 'bilibili' ? t('openInBilibili') : v.platform === 'zhihu' ? t('openInZhihu') : t('openInDouyin')}: ${v.title}`}
+                                 title={v.title}
                               >
                                 <span className="truncate">{v.title}</span>
                                 <span className="opacity-0 group-hover/title:opacity-60 text-[10px] flex-shrink-0 transition-opacity">↗</span>
                               </a>
+                            {!isNote && (
+                              <button
+                                type="button"
+                                onClick={() => void handleArchive(v)}
+                                disabled={archivingId !== null}
+                                className="text-[10px] px-1.5 py-0.5 rounded hover:bg-black/5 text-[var(--color-ink-muted)] disabled:opacity-40 cursor-pointer flex-shrink-0"
+                                title={t('archiveVideoTooltip')}
+                                aria-label={t('archiveVideoTooltip')}
+                                aria-busy={archivingId === v.id}
+                              >
+                                {archivingId === v.id ? '⏳' : '↓'}
+                              </button>
+                            )}
+
                             {v.status === 'done' && (
                               <div className="flex gap-1 flex-shrink-0 opacity-80 group-hover:opacity-100">
                                 <button
@@ -1539,6 +1583,7 @@ export default function SourcesPanel({
           platform={exportScope.platform}
           doneCount={doneCount}
           onClose={closeExportModal}
+          onPackageImported={() => { if (mountedRef.current) onBuildComplete(); }}
           onExportStarted={(taskId, mode) => startExportPolling(taskId, mode)}
         />
       )}

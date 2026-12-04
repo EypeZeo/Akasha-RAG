@@ -303,7 +303,7 @@ def test_douyin_asr_cancellation_resolves_to_pending_not_failed(tmp_path, monkey
     monkeypatch.setattr(knowledge_module, "get_chroma_service", lambda: chroma)
     monkeypatch.setattr("app.services.media_service.clean_audio_cache", Mock())
 
-    def download(url, item_id, cancel_check=None):
+    def download(url, item_id, *, platform="", cancel_check=None):
         assert callable(cancel_check)
         path = tmp_path / f"{item_id}.mp3"
         path.write_bytes(b"fixture audio")

@@ -92,6 +92,11 @@ async def require_local_client(
     if request.method == "GET":
         route = request.scope.get("route")
         route_path = getattr(route, "path", None)
+        if (
+            route_path == "/knowledge/archive/{content_item_id}/download"
+            and request.headers.get("sec-fetch-site") == "same-origin"
+        ):
+            return
         # AI export creates/caches a summary and can incur provider charges.
         # Only the original, read-only download may use native navigation.
         generates_summary = (

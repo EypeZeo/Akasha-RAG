@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback, useId, useRef } from 'react';
 import { useI18n, SupportedLang } from '../i18n';
 import * as api from '../api';
+import ArchiveSettingsSection from './ArchiveSettingsSection';
+import PackageSection from './PackageSection';
+import { platformIcon } from './platformMeta';
 import {
   COLLECTIONS_PER_PAGE_OPTIONS,
   VIDEOS_PER_PAGE_OPTIONS,
@@ -37,6 +40,7 @@ interface SettingsModalProps {
   onOpenLogs: () => Promise<void>;
   onOpenLoginModal?: (platform: api.PlatformKind) => void;
   onAccountsChanged?: () => void;
+  onPackageImported?: () => void;
   accountRefreshKey?: number;
 }
 
@@ -77,11 +81,8 @@ function Disclosure({ title, description, icon, children }: {
 function PlatformAvatar({ platform, avatarUrl }: { platform: api.PlatformKind; avatarUrl?: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [avatarUrl]);
-  const fallback = platform === 'bilibili'
-    ? '/platform-icons/bilibili.svg'
-    : platform === 'zhihu'
-    ? '/platform-icons/zhihu.svg'
-    : '/platform-icons/douyin.svg';
+  // 查表，不再用三元兜底成抖音：第四个平台会显示错误品牌。
+  const fallback = platformIcon(platform) ?? '';
   return (
     <img
       src={avatarUrl && !failed ? avatarUrl : fallback}
@@ -117,6 +118,7 @@ export default function SettingsModal({
   onOpenLogs,
   onOpenLoginModal,
   onAccountsChanged,
+  onPackageImported,
   accountRefreshKey = 0,
 }: SettingsModalProps) {
   const { lang, setLang, t, languages } = useI18n();
@@ -342,6 +344,23 @@ export default function SettingsModal({
         : item));
       onAccountsChanged?.();
     } catch (e: any) {
+      console.error(e);
+      alert(t('operationFailed'));
+    } finally {
+      setLoggingOutPlatform(null);
+    }
+  };
+
+  const handleYoutubeLogout = async () => {
+    setLoggingOutPlatform('youtube');
+    try {
+      const result = await api.youtubeLogout();
+      if (!result.success) throw new Error('logout failed');
+      setPlatforms(prev => prev.map(item => item.platform === 'youtube'
+        ? { ...item, is_logged_in: false, status: 'idle', nickname: '', avatar_url: '' }
+        : item));
+      onAccountsChanged?.();
+    } catch (e) {
       console.error(e);
       alert(t('operationFailed'));
     } finally {
@@ -631,6 +650,46 @@ export default function SettingsModal({
                   </div>
                 );
               })()}
+
+              {/* YouTube Account */}
+              {(() => {
+                const youtube = platforms.find(p => p.platform === 'youtube');
+                const isLogged = youtube?.is_logged_in ?? false;
+                return (
+                  <div className="flex flex-col justify-between p-3 rounded-xl border border-[var(--color-border)] bg-white shadow-2xs gap-3">
+                    <div className="flex items-center gap-2">
+                      <PlatformAvatar platform="youtube" avatarUrl={youtube?.avatar_url} />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-[var(--color-ink)] truncate">{youtube?.nickname || t('platformYoutube')}</div>
+                        <span className={`inline-flex items-center gap-1 text-[10px] font-medium ${isLogged ? 'text-red-600' : 'text-gray-400'}`}>
+                          <span className={`w-1.5 h-1.5 rounded-full ${isLogged ? 'bg-red-600' : 'bg-gray-300'}`} />
+                          {isLogged ? t('loggedIn') : t('notLoggedIn')}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end">
+                      {isLogged ? (
+                        <button
+                          type="button"
+                          onClick={handleYoutubeLogout}
+                          disabled={loggingOutPlatform !== null}
+                          className="px-3 py-1 text-xs text-red-600 font-medium rounded-lg border border-red-200 hover:bg-red-50 cursor-pointer disabled:opacity-50"
+                        >
+                          {loggingOutPlatform === 'youtube' ? t('loggingOut') : t('logout')}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => { onClose(); onOpenLoginModal?.('youtube'); }}
+                          className="px-3 py-1 text-xs text-red-600 font-semibold bg-red-50 hover:bg-red-100 rounded-lg border border-red-200 cursor-pointer"
+                        >
+                          {t('loginYoutube')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
           )}
@@ -656,6 +715,10 @@ export default function SettingsModal({
 
           {!accountPage && (
           <div className="space-y-6">
+          {/* Section: 媒体归档（存储） */}
+          <ArchiveSettingsSection />
+          <PackageSection onImported={onPackageImported} />
+
           {/* Section: API Keys (DashScope) */}
           <div className="rounded-xl border border-[var(--color-border)] p-4 bg-white/60 space-y-3">
             <div className="flex items-center gap-2">

@@ -124,6 +124,16 @@ PLATFORMS: dict[str, PlatformFacts] = {
         frozenset({"zhihu.com", "zhimg.com", "zhimg.com.cn"}),
         capabilities=frozenset({CAPABILITY_ARTICLE_TEXT}),
     ),
+    "youtube": _facts(
+        "youtube",
+        "YouTube",
+        "https://www.youtube.com/watch?v={remote_item_id}",
+        # 缩略图 i.ytimg.com → ytimg.com；频道头像 yt3.ggpht.com / yt3.googleusercontent.com。
+        # 这三家都由 Google 控制，且都只用于展示与 OCR 取图，不放宽就取不到封面。
+        frozenset({"ytimg.com", "ggpht.com", "googleusercontent.com"}),
+        # 优先使用字幕，缺少字幕时转写音频。
+        capabilities=frozenset({CAPABILITY_SUBTITLE, CAPABILITY_AUDIO_ASR}),
+    ),
 }
 
 

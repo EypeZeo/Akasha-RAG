@@ -25,6 +25,7 @@
 | 抖音 | 短视频、图文 |
 | 哔哩哔哩 | 视频 |
 | 知乎 | 视频、图文内容（文章、回答等） |
+| YouTube | 视频（稍后观看 / 喜欢的视频 / 自建播放列表；字幕优先，无字幕走语音转写） |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[抖音收藏夹]
         BILI[哔哩哔哩收藏夹]
         ZH[知乎收藏夹]
+        YT[YouTube]
     end
     DY --> DL[下载音频<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[可用字幕]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[图文笔记<br/>Qwen-VL 视觉提取]
     ZH --> TEXT[网页正文<br/>文章 / 回答 / 视频说明]
     DL --> ASR[语音转写<br/>DashScope ASR]
@@ -112,7 +117,9 @@ start.bat
 
 ## 使用流程
 
-1. 「扫码登录」→ 选择抖音、哔哩哔哩或知乎并按提示完成登录 → 各平台分别登录，互不影响
+1. 「平台登录」→ 选择抖音、哔哩哔哩、知乎或 YouTube 并按提示完成登录 → 各平台分别登录，互不影响
+   （前三个平台是扫码；YouTube 会打开一个浏览器窗口，需要你自己在里面完成 Google 登录——本工具不代填账号密码）
+   也可以在 YouTube 登录页从本机浏览器导入登录状态，或导入 `cookies.txt`。
 2. 「同步」拉取收藏夹（已经同步过的话，再点一次会重新抓取一遍，并告诉你这次新增/减少了多少条）
 3. 「一键入库」→ 后台自动下载音频或提取图文内容 → 转写成文字 → 向量化（进度实时显示）
 4. 右侧对话区直接提问；「导出」可以把已经入库的内容批量导出成 Word/Excel/Markdown/PPT/PDF
@@ -163,6 +170,9 @@ backend/
 │     ├─ llm_service.py           DeepSeek 对话 + DashScope Embedding
 │     ├─ rag_service.py           检索 + 生成
 │     ├─ knowledge_service.py     入库流水线编排
+│     ├─ media_archive_service.py 原视频归档（yt-dlp）与 LRU 清理
+│     ├─ package_export_service.py / package_import_service.py  知识库包导出 / 校验 / 导入
+│     ├─ youtube/                 YouTube 页面解析、客户端、正文提取器
 │     ├─ worker.py                入库后台队列
 │     ├─ export_worker.py         批量导出后台任务
 │     └─ batch_export_service.py / markdown_export.py   多格式导出
@@ -207,6 +217,16 @@ version.txt                        版本号单一来源（release-please 维护
 | GET | `/api/knowledge/export/batch/{task_id}` | 查询批量导出任务 |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | 下载批量导出结果 |
 | POST | `/api/system/pick-directory` | 系统原生目录选择框 |
+| POST | `/api/auth/youtube/login/start` | 打开浏览器窗口开始 YouTube 登录 |
+| GET | `/api/auth/youtube/login/status` | 查询 YouTube 登录状态 |
+| POST | `/api/auth/youtube/logout` | 退出 YouTube 登录 |
+| POST | `/api/knowledge/archive/{content_item_id}` | 下载并归档原视频（需在设置中开启） |
+| GET | `/api/knowledge/archive/stats` | 归档占用与配额 |
+| POST | `/api/knowledge/package/export` | 导出 `.akasha` 知识库包 |
+| POST | `/api/knowledge/package/validate` | 只读校验知识库包 |
+| POST | `/api/knowledge/package/import` | 导入知识库包 |
+| GET | `/api/settings/archive` | 读取媒体归档设置与用量 |
+| PUT | `/api/settings/archive` | 修改归档开关 / 画质上限 / 配额 |
 | POST | `/api/chat/ask` | 发起对话 |
 | POST | `/api/chat/ask/stream` | 发起流式对话 |
 | GET | `/api/chat/sessions` | 获取对话列表 |

@@ -26,6 +26,7 @@ from app.services.platform_registry import (
     is_note_kind,
     needs_note_extraction,
     platform_capability_precheck,
+    platform_supports,
     supported_platforms,
     try_get_platform,
 )
@@ -33,6 +34,7 @@ from app.services.platform_registry import (
 DOUYIN = "douyin"
 BILIBILI = "bilibili"
 ZHIHU = "zhihu"
+YOUTUBE = "youtube"
 
 
 # --------------------------------------------------------------------------
@@ -40,13 +42,15 @@ ZHIHU = "zhihu"
 # --------------------------------------------------------------------------
 
 def test_registry_lists_all_connected_platforms():
-    assert supported_platforms() == (DOUYIN, BILIBILI, ZHIHU)
-    assert set(PLATFORMS) == {DOUYIN, BILIBILI, ZHIHU}
+    # 顺序是稳定的：分区分页与评测清单依赖它。新增平台只能追加到末尾。
+    assert supported_platforms() == (DOUYIN, BILIBILI, ZHIHU, YOUTUBE)
+    assert set(PLATFORMS) == {DOUYIN, BILIBILI, ZHIHU, YOUTUBE}
 
 
-@pytest.mark.parametrize("platform", [DOUYIN, BILIBILI, ZHIHU, "  DouYin  ", "BILIBILI"])
+@pytest.mark.parametrize("platform", [DOUYIN, BILIBILI, ZHIHU, YOUTUBE, "  DouYin  ", "BILIBILI"])
 def test_get_platform_normalises_case_and_whitespace(platform):
-    assert get_platform(platform).platform in (DOUYIN, BILIBILI, ZHIHU)
+    assert get_platform(platform).platform in (DOUYIN, BILIBILI, ZHIHU, YOUTUBE)
+    assert get_platform(platform.upper()).platform == get_platform(platform).platform
 
 
 def test_get_platform_raises_for_unknown_platform():
@@ -78,10 +82,11 @@ def test_every_platform_fact_is_complete():
 def test_canonical_url_is_byte_identical_to_the_historical_templates():
     assert build_canonical_url(DOUYIN, "7123456789") == "https://www.douyin.com/video/7123456789"
     assert build_canonical_url(BILIBILI, "BV1xx411c7mD") == "https://www.bilibili.com/video/BV1xx411c7mD"
+    assert build_canonical_url(YOUTUBE, "dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
 def test_canonical_url_for_unknown_platform_is_empty_not_douyin():
-    for unknown in ("xiaohongshu", "youtube", "douban", "", None):
+    for unknown in ("xiaohongshu", "douban", "tiktok", "", None):
         url = build_canonical_url(unknown, "some-remote-id")
         assert url == ""
         assert "douyin.com" not in url
@@ -162,7 +167,7 @@ def test_evaluation_and_adapter_layers_are_derived_from_the_registry():
     assert factory.list_supported_platforms() == list(supported_platforms())
     assert rag_evaluation.SUPPORTED_PLATFORMS == frozenset(("all", *supported_platforms()))
     assert [get_platform(p).collection_name for p in supported_platforms()] == [
-        "akasha_douyin", "akasha_bilibili", "akasha_zhihu",
+        "akasha_douyin", "akasha_bilibili", "akasha_zhihu", "akasha_youtube",
     ]
 
 
@@ -224,18 +229,49 @@ async def test_sync_route_rejects_unknown_platform_using_the_registry():
     assert await sync_favorites(platform="unknown", db=None) == {"success": False, "message": "不支持的平台"}
 
 
+@pytest.mark.asyncio
+async def test_sync_route_dispatches_youtube_instead_of_falling_through_to_all(monkeypatch):
+    """``else`` 曾经等价于 "all"：注册表多一个平台，``sync?platform=X`` 会同步另外三个。
+
+    现在 YouTube 有真实分支：路由必须**只**调用 ``sync_from_youtube``，
+    并把它的结果原样返回（而不是悄悄去同步抖音/B站/知乎）。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.services import favorites_service as favorites_module
+    from app.services.worker import worker
+
+    worker.unblock_platform("youtube")
+    calls: list[str] = []
+    payload = {"videos_total": 2, "partial": False, "summary_message": "ok"}
+    monkeypatch.setattr(
+        favorites_module.favorites_service, "sync_from_youtube",
+        AsyncMock(side_effect=lambda _db: (calls.append("youtube"), payload)[1]),
+    )
+    for name in ("sync_from_douyin", "sync_from_bilibili", "sync_from_zhihu"):
+        monkeypatch.setattr(
+            favorites_module.favorites_service, name,
+            AsyncMock(side_effect=lambda _db, _n=name: calls.append(_n)),
+        )
+
+    result = await sync_favorites(platform="youtube", db=None)
+    assert result["success"] is True
+    assert result["videos_total"] == 2
+    assert calls == ["youtube"]
+
+
 # --------------------------------------------------------------------------
 # 5. 形态判据：只有一处、0 与负时长同归类
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("platform", [DOUYIN, BILIBILI, "zhihu", None, ""])
+@pytest.mark.parametrize("platform", [DOUYIN, BILIBILI, "zhihu", YOUTUBE, None, ""])
 @pytest.mark.parametrize("duration", [0, -1, -3600])
 def test_zero_and_negative_durations_are_notes_for_every_platform(platform, duration):
     assert content_kind.is_note(platform, duration) is True
     assert content_kind.content_kind_for(platform, duration) == "note"
 
 
-@pytest.mark.parametrize("platform", [DOUYIN, BILIBILI, "zhihu", None, ""])
+@pytest.mark.parametrize("platform", [DOUYIN, BILIBILI, "zhihu", YOUTUBE, None, ""])
 @pytest.mark.parametrize("duration", [1, 42, 3600])
 def test_positive_durations_are_videos_for_every_platform(platform, duration):
     assert content_kind.is_note(platform, duration) is False
@@ -264,6 +300,9 @@ def test_note_extraction_is_douyin_only_so_the_pipeline_cannot_misroute():
     assert needs_note_extraction(DOUYIN, 0) is True
     assert needs_note_extraction(DOUYIN, 120) is False
     assert needs_note_extraction("zhihu", 0) is False
+    # YouTube 只声明了 subtitle / audio_asr：零时长条目也不能进抖音图集分支。
+    assert needs_note_extraction(YOUTUBE, 0) is False
+    assert platform_supports(YOUTUBE, "subtitle") is True
 
 
 def test_pipeline_gate_matches_the_historical_expression_on_every_real_input():
@@ -274,7 +313,7 @@ def test_pipeline_gate_matches_the_historical_expression_on_every_real_input():
     算视频，本次收敛为图文。
     """
     for duration in (None, 0, 1, 60, 3600):
-        for platform in (DOUYIN, BILIBILI, "zhihu"):
+        for platform in (DOUYIN, BILIBILI, "zhihu", YOUTUBE):
             historical = platform == DOUYIN and duration in (0, None)
             assert needs_note_extraction(platform, duration) is historical, (platform, duration)
     assert needs_note_extraction(DOUYIN, -5) is True  # 收敛后的偏差，仅此一处
@@ -313,5 +352,6 @@ def test_platform_capability_precheck_is_the_early_gate():
     assert platform_capability_precheck(DOUYIN) is None
     assert platform_capability_precheck(BILIBILI) is None
     assert platform_capability_precheck(ZHIHU) is None
+    assert platform_capability_precheck(YOUTUBE) is None
     reason = platform_capability_precheck("xiaohongshu")
     assert reason and "xiaohongshu" in reason and DOUYIN in reason

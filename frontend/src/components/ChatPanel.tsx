@@ -1,13 +1,14 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, FormEvent } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import * as api from '../api';
+import { PLATFORM_LABEL_KEYS, PLATFORM_ORDER, platformLabelKey } from './platformMeta';
 import ChatSessionDrawer from './ChatSessionDrawer';
 import type { ChatExportLabels } from '../utils/chatExport';
 import { freezeMessages, messageFromItem } from '../utils/chatHistory';
 import { useChatExport } from '../hooks/useChatExport';
 import ChatPrintDocument from './ChatPrintDocument';
 import { useI18n } from '../i18n';
-import { useWorkspaceStore, type Platform } from '../store/workspace';
+import { useWorkspaceStore } from '../store/workspace';
 import { isNearBottom } from '../utils/chatScroll';
 import ApiKeyMissingModal from './ApiKeyMissingModal';
 import ChatMessageRow, { type Message } from './ChatMessageRow';
@@ -601,9 +602,8 @@ export default function ChatPanel({ collectionId, platform, statsRefreshKey, act
   // 请求实际检索的平台：发出去的就是 platform prop（选中收藏夹时是它自己的平台）。上面的 chip 只是浏览筛选，
   // 两者只在「选中了收藏夹、筛选却是全部」时不同，所以收藏夹标签要把这个平台写出来。
   const searchPlatform = platform ?? scopePlatform;
-  const searchPlatformLabel = searchPlatform === 'douyin' ? t('platformDouyin')
-    : searchPlatform === 'bilibili' ? t('platformBilibili')
-    : searchPlatform === 'zhihu' ? t('platformZhihu') : t('scopeAll');
+  const searchPlatformKey = platformLabelKey(searchPlatform);
+  const searchPlatformLabel = searchPlatformKey ? t(searchPlatformKey) : t('scopeAll');
   const promptChips = [
     t('promptSummary'),
     t('promptActionSteps'),
@@ -634,7 +634,7 @@ export default function ChatPanel({ collectionId, platform, statsRefreshKey, act
 
           {/* Retrieval scope switcher */}
           <div className="flex items-center gap-1 p-0.5 rounded-full bg-black/[0.04] text-[11px]">
-            {(['all', 'douyin', 'bilibili', 'zhihu'] as Platform[]).map(p => (
+            {(['all', ...PLATFORM_ORDER] as api.Platform[]).map(p => (
               <button
                 key={p}
                 type="button"
@@ -646,7 +646,7 @@ export default function ChatPanel({ collectionId, platform, statsRefreshKey, act
                     : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                {p === 'all' ? `🌐 ${t('scopeAll')}` : p === 'douyin' ? t('platformDouyin') : p === 'bilibili' ? t('platformBilibili') : t('platformZhihu')}
+                {p === 'all' ? `🌐 ${t('scopeAll')}` : t(PLATFORM_LABEL_KEYS[p])}
               </button>
             ))}
           </div>

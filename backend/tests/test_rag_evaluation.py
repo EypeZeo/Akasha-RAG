@@ -337,6 +337,7 @@ def test_local_index_preflight_reports_ready_metadata_without_provider_calls():
         {"name": "akasha_douyin", "platform": "douyin"},
         {"name": "akasha_bilibili", "platform": "bilibili"},
         {"name": "akasha_zhihu", "platform": "zhihu"},
+        {"name": "akasha_youtube", "platform": "youtube"},
     ]
 
 

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -25,8 +26,9 @@ from app.models.entities import (
     ContentPart,
     IngestionItem,
     TRANSCRIPT_SOURCE_ARTICLE_TEXT,
-    TRANSCRIPT_SOURCE_UNKNOWN,
 )
+from app.services.adapters.transcript import TranscriptPart, TranscriptRequest
+from app.services.adapters.transcript_registry import get_transcript_provider
 from app.services.asr_service import asr_service
 from app.services.chroma_service import get_chroma_service
 from app.services.collection_scope import resolve_collection
@@ -43,10 +45,37 @@ from app.services.platform_registry import (
     platform_supports,
 )
 from app.services import substantive
-from app.services.text_processing import build_fixed_chunks, clean_title_for_index
+from app.services.text_processing import (
+    RawSegment,
+    build_chunks_from_segments,
+    build_fixed_chunks,
+    clean_title_for_index,
+)
 from app.services.worker import worker
 
 logger = logging.getLogger(__name__)
+
+
+def _chunk_part(part_text: str, segments: tuple) -> tuple[list[str], list[float] | None]:
+    """把一个分P切块；有分段（字幕/ASR 时间轴）时同时给出每块的起始秒。
+
+    没有分段就走原来的固定切块，``start_seconds`` 返回 ``None``——向量 metadata
+    里就不会出现 ``start_sec``，与历史数据保持一致（读侧按"无时间点"处理）。
+    """
+    if segments:
+        raw = [
+            RawSegment(
+                text=segment.text,
+                start_ms=int(max(0.0, float(segment.start)) * 1000),
+                end_ms=int(max(0.0, float(segment.end)) * 1000),
+                lang="",
+            )
+            for segment in segments
+        ]
+        results = [(item.text, item.start_ms / 1000) for item in build_chunks_from_segments(raw) if item.text.strip()]
+        if results:
+            return [text for text, _ in results], [start for _, start in results]
+    return build_fixed_chunks(part_text), None
 
 #: 入库失败原因写入 ``ingestion_items.error_code`` 的取值：平台不受支持。
 #: 该列此前从未在实时流水线里被写过（只有抓取诊断写它），平台能力拒绝是第一个
@@ -217,7 +246,7 @@ class KnowledgeService:
         import threading
         from concurrent.futures import ThreadPoolExecutor
         from app.db.session import session_factory
-        from app.services.media_service import audio_cache_lease, clean_audio_cache
+        from app.services.media_service import audio_cache_key, audio_cache_lease, clean_audio_cache
         from app.services.vision_service import vision_service
 
         # 重复排队和重复 ID 不能再次覆盖已完成的正文、向量或失败原因。
@@ -384,13 +413,14 @@ class KnowledgeService:
                 if not claimed:
                     return
 
+                transcript_provider = get_transcript_provider(item_platform)
                 type_tag = (
                     "图文" if is_note
                     else "知乎正文" if is_article_text
-                    else "B站视频" if item_platform == "bilibili"
+                    else transcript_provider.type_tag if transcript_provider is not None
                     else "视频"
                 )
-                part_transcripts: list[tuple[ContentPart, str]] = []
+                part_transcripts: list[tuple[ContentPart, str, tuple]] = []
                 if bail_if_cancelled(content_ref, claimed, item_platform):
                     return
                 if is_article_text and has_checkpoint:
@@ -437,72 +467,70 @@ class KnowledgeService:
                             .values(transcript_source=TRANSCRIPT_SOURCE_ARTICLE_TEXT)
                         )
                         article_db.commit()
-                elif item_platform == "bilibili":
-                    report(f"📺 提取 B站正文 (字幕/语音): {title[:22]}...")
+                elif transcript_provider is not None:
+                    # 平台名不在这里出现：谁能提供正文、按什么顺序取，由提取器契约
+                    # （adapters/transcript.py）与它的注册表决定。B 站的字幕优先、
+                    # 分P 顺序、取消语义、aclose 全部在 BilibiliTranscriptProvider 里，
+                    # 与新平台走同一条路。
+                    report(f"📺 提取 {type_tag} 正文 (字幕/语音): {title[:22]}...")
                     save_state(content_ref, status="downloading")
-                    import asyncio
-                    from app.services.bilibili.client import bilibili_client
-                    from app.services.bilibili.content_fetcher import bilibili_content_fetcher
                     with session_factory() as part_db:
                         parts = part_db.scalars(select(ContentPart).where(
                             ContentPart.content_item_id == item.content_item_id
                         ).order_by(ContentPart.part_index)).all()
                     if not parts:
-                        raise RuntimeError("B站视频缺少分P元数据，请先重新同步收藏夹")
+                        raise RuntimeError(f"{type_tag}缺少分P元数据，请先重新同步收藏夹")
 
-                    def _cancel_check() -> bool:
-                        return worker.is_cancelled(task_id) or worker.is_platform_blocked(item_platform)
-
-                    async def _fetch_all_parts() -> tuple[list[tuple[ContentPart, str]], bool]:
-                        # 一次 asyncio.run 里顺序处理全部分 P（保持原有的逐 P
-                        # 顺序行为不变），而不是每个分 P 各开关一次事件循环——
-                        # 后者会让 bilibili_client 在每次 asyncio.run 内都新
-                        # 建一个绑定当前循环的 AsyncClient，循环销毁时这个
-                        # client 从未被关闭，连接被悬空丢弃（BUG-04）。
-                        results: list[tuple[ContentPart, str]] = []
-                        cancelled = False
-                        try:
-                            for p in parts:
-                                if _cancel_check():
-                                    cancelled = True
-                                    break
-                                try:
-                                    text = await bilibili_content_fetcher.fetch_transcript(
-                                        bvid=platform_item_id, cid=int(p.remote_part_id), title=title,
-                                        part_title=p.part_title,
-                                        cancel_check=_cancel_check,
-                                    )
-                                except TranscriptionCancelled:
-                                    cancelled = True
-                                    break
-                                results.append((p, text))
-                        finally:
-                            await bilibili_client.aclose()
-                        return results, cancelled
-
-                    fetched_parts, was_cancelled = asyncio.run(_fetch_all_parts())
-                    part_transcripts.extend(fetched_parts)
-                    if was_cancelled:
+                    part_request = TranscriptRequest(
+                        platform=item_platform,
+                        remote_item_id=platform_item_id,
+                        title=title,
+                        parts=tuple(
+                            TranscriptPart(
+                                content_part_id=part.id,
+                                remote_part_id=part.remote_part_id,
+                                part_index=part.part_index,
+                                part_title=part.part_title or "",
+                                duration=part.duration or 0,
+                            )
+                            for part in parts
+                        ),
+                        cancel_check=lambda: (
+                            worker.is_cancelled(task_id)
+                            or worker.is_platform_blocked(item_platform)
+                        ),
+                        checkpoint_text=transcript_text,
+                    )
+                    # 一次 asyncio.run 跑完整个平台提取（保持"每个内容一个事件循环"，
+                    # 避免 AsyncClient 绑定到已销毁的循环上——BUG-04 的成因）。
+                    transcript_result = asyncio.run(transcript_provider.fetch(part_request))
+                    if transcript_result.cancelled:
+                        # 取消是 pending 回退，不是失败；语义与旧实现逐位一致。
                         bail_if_cancelled(content_ref, claimed, item_platform)
                         return
-                    transcript_text = "\n\n".join(text for _, text in part_transcripts)
+                    rows_by_id = {part.id: part for part in parts}
+                    part_transcripts.extend(
+                        (rows_by_id[result.content_part_id], result.text, result.segments)
+                        for result in transcript_result.parts
+                        if result.content_part_id in rows_by_id
+                    )
+                    transcript_text = transcript_result.text
                     if bail_if_cancelled(content_ref, claimed, item_platform):
                         return
-                    if fetched_parts:
-                        # 分 P 正文的来源归因——正文在这里第一次被真正提交。
-                        # 诚实说明：fetch_transcript() 只返回一个 str，把"官方/AI
-                        # 字幕"和"DASH 音频 ASR"两条路径的结果合并了，调用方无法
-                        # 区分走的是哪条（它只在正文前缀里留了【视频字幕】/
-                        # 【视频语音转写】，而本仓库明确不靠匹配文本判断语义，
-                        # 见下面 ASR 取消的处理）。所以这里写 UNKNOWN 而不是猜一个
-                        # 来源；要写真实来源，需要 content_fetcher 暴露带来源的
-                        # 返回值——那是本次改动写入范围之外的文件，已在报告中列出。
+                    if transcript_result.parts:
+                        # 来源归因按"每个分P自己声称的来源"分组写入，而不是一律写
+                        # UNKNOWN。当前 B 站提取器只声称 unknown（抓取器不暴露字幕
+                        # 与 ASR 之分），但结构上已经能承载真实值。
+                        sources: dict[str, list[int]] = {}
+                        for result in transcript_result.parts:
+                            sources.setdefault(result.source, []).append(result.content_part_id)
                         with session_factory() as part_db:
-                            part_db.execute(
-                                update(ContentPart)
-                                .where(ContentPart.id.in_([p.id for p, _ in fetched_parts]))
-                                .values(transcript_source=TRANSCRIPT_SOURCE_UNKNOWN)
-                            )
+                            for source, part_ids in sources.items():
+                                part_db.execute(
+                                    update(ContentPart)
+                                    .where(ContentPart.id.in_(part_ids))
+                                    .values(transcript_source=source)
+                                )
                             part_db.commit()
                     save_state(content_ref, transcript_text=transcript_text, status="transcribing")
                 else:
@@ -533,10 +561,11 @@ class KnowledgeService:
                     def _cancel_check() -> bool:
                         return worker.is_cancelled(task_id) or worker.is_platform_blocked(item_platform)
 
-                    with audio_cache_lease(platform_item_id):
+                    with audio_cache_lease(audio_cache_key(item_platform, platform_item_id)):
                         try:
                             audio_path = download_audio(
-                                audio_url, platform_item_id, cancel_check=_cancel_check,
+                                audio_url, platform_item_id,
+                                platform=item_platform, cancel_check=_cancel_check,
                             )
                         except MediaDownloadCancelled as exc:
                             raise TranscriptionCancelled(str(exc)) from exc
@@ -548,6 +577,8 @@ class KnowledgeService:
                         report(f"📹 语音转写: {title[:22]}...")
 
                         try:
+                            # transcribe_to_text 内部会为超长音频自动分段；
+                            # 短音频仍是一次调用，行为不变。
                             transcript_text = asr_service.transcribe_to_text(
                                 audio_path,
                                 cancel_check=_cancel_check,
@@ -576,17 +607,20 @@ class KnowledgeService:
                 if part_transcripts:
                     # Each Bilibili page has independent vector IDs/metadata,
                     # preserving P-specific provenance and avoiding P1-only RAG.
-                    for part, part_text in part_transcripts:
+                    for part, part_text, part_segments in part_transcripts:
                         if bail_if_cancelled(content_ref, claimed, item_platform):
                             return
-                        chunks = build_fixed_chunks(part_text)
+                        chunks, start_seconds = _chunk_part(part_text, part_segments)
                         if not chunks:
                             raise RuntimeError(f"P{part.part_index} 正文切块为空")
-                        header = f"B站视频标题：{clean_title_for_index(title)}\n分P：{part.part_title}"
+                        header = f"{type_tag}标题：{clean_title_for_index(title)}\n分P：{part.part_title}"
                         if author:
                             header += f"\n作者：{author}"
                         if header not in chunks:
                             chunks = [header] + chunks
+                            # 头部块没有时间轴，用 0 占位以保持与切块一一对应。
+                            if start_seconds is not None:
+                                start_seconds = [0.0] + start_seconds
                         embeddings = embedding_client.embed_texts(chunks)
                         if bail_if_cancelled(content_ref, claimed, item_platform):
                             return
@@ -596,11 +630,12 @@ class KnowledgeService:
                             platform_item_id=platform_item_id, title=title, chunks=chunks, embeddings=embeddings,
                             platform=item_platform, content_item_id=item.content_item_id,
                             canonical_url=canonical_url, part_id=int(part.id), part_index=part.part_index,
+                            start_seconds=start_seconds,
                         )
                     if bail_if_cancelled(content_ref, claimed, item_platform):
                         return
                     save_state(content_ref, status="done", error_message="", processed_at=datetime.now(timezone.utc))
-                    logger.info("入库成功 (B站多P): %s (%d parts)", platform_item_id, len(part_transcripts))
+                    logger.info("入库成功 (%s多P): %s (%d parts)", type_tag, platform_item_id, len(part_transcripts))
                     return
 
                 chunks = build_fixed_chunks(transcript_text)

@@ -57,7 +57,7 @@ def pipe(tmp_path, monkeypatch):
     chroma.upsert_video_chunks = Mock(return_value=[])
     monkeypatch.setattr(knowledge_module, "get_chroma_service", lambda: chroma)
 
-    def download(url, item_id, cancel_check=None):
+    def download(url, item_id, *, platform="", cancel_check=None):
         assert callable(cancel_check)
         return _fake_audio(tmp_path, item_id)
 

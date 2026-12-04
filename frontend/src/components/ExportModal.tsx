@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import * as api from '../api';
+import PackageSection from './PackageSection';
 import { useI18n } from '../i18n';
 import Dialog from './ui/Dialog';
 
@@ -8,6 +9,7 @@ const EXPORT_DIR_KEY = 'akasha:exportDir';
 interface Props {
   onClose: () => void;
   onExportStarted: (taskId: string, mode: 'local' | 'browser') => void;
+  onPackageImported?: () => void;
   collectionId: string;
   collectionTitle: string;
   /** Number of ingested records across all platforms, for the all-library option. */
@@ -16,7 +18,7 @@ interface Props {
   platform?: string;
 }
 
-export default function ExportModal({ onClose, onExportStarted, collectionId, collectionTitle, doneCount, platform = 'all' }: Props) {
+export default function ExportModal({ onClose, onExportStarted, onPackageImported, collectionId, collectionTitle, doneCount, platform = 'all' }: Props) {
   const { t } = useI18n();
   const titleId = useId();
   const [scope, setScope] = useState<'current' | 'all'>('current');
@@ -304,6 +306,11 @@ export default function ExportModal({ onClose, onExportStarted, collectionId, co
               </div>
             )}
           </div>
+        </div>
+
+        {/* 知识库包：与上面的"导出成文档"是两条不同的路径 */}
+        <div className="px-6 pb-2">
+          <PackageSection onImported={onPackageImported} />
         </div>
 
         {/* Footer */}

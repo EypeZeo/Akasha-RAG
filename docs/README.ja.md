@@ -25,6 +25,7 @@
 | Douyin | 短編動画、画像・テキスト投稿 |
 | 哔哩哔哩 | 動画 |
 | Zhihu | 動画、記事や回答などのテキスト・画像コンテンツ |
+| YouTube | 動画（後で見る / 高評価した動画 / 自作プレイリスト。字幕を優先し、字幕が無ければ音声文字起こし） |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[Douyin お気に入り]
         BILI[哔哩哔哩 お気に入り]
         ZH[Zhihu お気に入り]
+        YT[YouTube]
     end
     DY --> DL[音声ダウンロード<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[利用可能な字幕]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[画像ノート<br/>Qwen-VL 視覚抽出]
     ZH --> TEXT[ページ本文<br/>記事 / 回答 / 動画説明]
     DL --> ASR[文字起こし<br/>DashScope ASR]
@@ -108,7 +113,9 @@ start.bat
 
 ## 使い方
 
-1. 「QR ログイン」→ Douyin、哔哩哔哩、または Zhihu を選び、案内に従ってログイン（各プラットフォームは個別にログインします）
+1. 「プラットフォームログイン」→ Douyin、哔哩哔哩、Zhihu、または YouTube を選び、案内に従ってログイン（各プラットフォームは個別にログインします）
+   （前の 3 つは QR コードです。YouTube はブラウザウィンドウが開くので、その中で Google ログインをご自身で完了してください——本ツールがアカウントやパスワードを代理入力することはありません）
+   YouTube のログイン画面では、ローカルのブラウザーや `cookies.txt` ファイルからログイン状態を取り込むこともできます。
 2. 「同期」でお気に入りを取得（同期済みでも再クリックすると強制的に再取得し、追加/削除件数を表示）
 3. 「取り込み」→ バックエンドが音声取得または画像テキスト抽出 → 文字起こし → 埋め込み（進捗をリアルタイム表示）
 4. 右側の対話パネルで質問。「エクスポート」で取り込み済みの内容を Word/Excel/Markdown/PPT/PDF 出力
@@ -160,6 +167,9 @@ backend/
 │     ├─ llm_service.py           DeepSeek 対話 + DashScope 埋め込み
 │     ├─ rag_service.py           検索 + 生成
 │     ├─ knowledge_service.py     取り込みパイプラインの制御
+│     ├─ media_archive_service.py 元動画のアーカイブ（yt-dlp）と LRU クリーンアップ
+│     ├─ package_export_service.py / package_import_service.py  ナレッジベースパッケージのエクスポート / 検証 / インポート
+│     ├─ youtube/                 YouTube のページ解析、クライアント、本文抽出
 │     ├─ worker.py                取り込みのバックグラウンドキュー
 │     ├─ export_worker.py         一括エクスポートのバックグラウンドタスク
 │     └─ batch_export_service.py / markdown_export.py   マルチフォーマット出力
@@ -204,6 +214,16 @@ version.txt                        バージョンの単一ソース（release-p
 | GET | `/api/knowledge/export/batch/{task_id}` | 一括エクスポート状態を取得 |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | 一括エクスポートをダウンロード |
 | POST | `/api/system/pick-directory` | OS ネイティブのフォルダ選択 |
+| POST | `/api/auth/youtube/login/start` | ブラウザウィンドウを開いて YouTube ログインを開始 |
+| GET | `/api/auth/youtube/login/status` | YouTube ログイン状態を取得 |
+| POST | `/api/auth/youtube/logout` | YouTube からログアウト |
+| POST | `/api/knowledge/archive/{content_item_id}` | 元の動画をダウンロードしてアーカイブ（設定で有効にする必要あり） |
+| GET | `/api/knowledge/archive/stats` | アーカイブの使用量とクォータ |
+| POST | `/api/knowledge/package/export` | `.akasha` ナレッジベースパッケージをエクスポート |
+| POST | `/api/knowledge/package/validate` | 読み取り専用でパッケージを検証 |
+| POST | `/api/knowledge/package/import` | ナレッジベースパッケージをインポート |
+| GET | `/api/settings/archive` | メディアアーカイブ設定と使用量を取得 |
+| PUT | `/api/settings/archive` | アーカイブのオン/オフ・画質上限・クォータを変更 |
 | POST | `/api/chat/ask` | 対話を開始 |
 | POST | `/api/chat/ask/stream` | ストリーミング対話を開始 |
 | GET | `/api/chat/sessions` | 対話一覧を取得 |

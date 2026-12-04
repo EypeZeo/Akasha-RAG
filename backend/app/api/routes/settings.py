@@ -7,14 +7,19 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Literal, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 
+from app.core.config import settings
 from app.core.launcher_preferences import LauncherLanguage, get_launcher_language, set_launcher_language
 from app.services import settings_store
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/settings", tags=["设置"])
 
@@ -188,3 +193,62 @@ async def set_developer_mode(body: DeveloperModeRequest):
         "enabled": body.enabled,
         "message": f"开发者模式已{'启用' if body.enabled else '禁用'}",
     }
+
+
+# ===== 媒体归档设置（开关 / 画质上限 / 配额）=====
+
+class ArchiveSettingsRequest(BaseModel):
+    enabled: bool | None = None
+    max_height: int | None = Field(default=None, ge=240, le=2160)
+    quota_gb: float | None = Field(default=None, ge=1, le=2048)
+
+
+async def _archive_usage() -> dict:
+    """归档用量统计，失败时降级成 ``{}`` + ``usage_error``。
+
+    归档目录/表可能还不存在（用户从没开过归档），磁盘也可能整个不可读。
+    设置页只是要显示一行用量，绝不能因此整页 500。
+    """
+    # 延迟导入：media_archive_service 会拉起 yt_dlp，设置路由不该在应用启动时就付这个代价。
+    from app.services.media_archive_service import archive_stats
+
+    try:
+        # 统计会扫目录+查表：放在线程池里跑，不占事件循环。
+        return {"usage": await run_in_threadpool(archive_stats)}
+    except Exception as exc:  # noqa: BLE001 - 用量读不到不影响设置本身
+        logger.warning("归档用量统计失败：%s", exc)
+        return {"usage": {}, "usage_error": str(exc) or exc.__class__.__name__}
+
+
+async def _archive_payload() -> dict:
+    prefs = settings_store.get_archive_preferences()
+    payload = {
+        "success": True,
+        "enabled": prefs.enabled,
+        "max_height": prefs.max_height,
+        "quota_gb": prefs.quota_gb,
+        # 单文件上限不在运行时设置的可改范围内，但仍然回给前端展示。
+        "single_file_max_bytes": int(settings.media_archive_max_bytes),
+    }
+    payload.update(await _archive_usage())
+    return payload
+
+
+@router.get("/archive")
+async def get_archive_settings():
+    """媒体归档的生效设置 + 当前用量。"""
+    return await _archive_payload()
+
+
+@router.put("/archive")
+async def update_archive_settings(body: ArchiveSettingsRequest):
+    """只写入请求体里出现的字段（省略 = 保持原样），返回最新生效值。"""
+    try:
+        settings_store.set_archive_preferences(
+            enabled=body.enabled,
+            max_height=body.max_height,
+            quota_gb=body.quota_gb,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _archive_payload()

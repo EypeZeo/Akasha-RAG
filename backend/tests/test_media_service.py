@@ -61,7 +61,7 @@ def test_same_item_calls_publish_once_and_return_same_cache(cache, monkeypatch):
     monkeypatch.setattr(media, "_resolve_ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr(media, "_valid_mp3", lambda path, _: path.exists())
 
-    def download(url, item, directory, ffmpeg, *, cancel_check=None):
+    def download(url, item, directory, ffmpeg, *, platform="", cancel_check=None):
         calls.append(item)
         entered.set()
         assert release.wait(5)
@@ -70,19 +70,19 @@ def test_same_item_calls_publish_once_and_return_same_cache(cache, monkeypatch):
         return source
 
     def transcode(source, target, ffmpeg):
-        assert not (cache / "123.mp3").exists()
+        assert not (cache / "douyin_123.mp3").exists()
         target.write_bytes(b"completed audio")
 
     monkeypatch.setattr(media, "_download_raw", download)
     monkeypatch.setattr(media, "_transcode", transcode)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        one = pool.submit(media.download_audio, "https://www.douyin.com/video/123", "123")
+        one = pool.submit(media.download_audio, "https://www.douyin.com/video/123", "123", platform="douyin")
         assert entered.wait(5)
-        two = pool.submit(media.download_audio, "https://www.douyin.com/video/123", "123")
+        two = pool.submit(media.download_audio, "https://www.douyin.com/video/123", "123", platform="douyin")
         release.set()
-        assert one.result(timeout=5) == two.result(timeout=5) == cache / "123.mp3"
+        assert one.result(timeout=5) == two.result(timeout=5) == cache / "douyin_123.mp3"
     assert calls == ["123"]
-    assert list(cache.iterdir()) == [cache / "123.mp3"]
+    assert list(cache.iterdir()) == [cache / "douyin_123.mp3"]
 
 
 def test_transcode_failure_never_publishes_partial_mp3_or_returns_raw(cache, monkeypatch):
@@ -96,9 +96,9 @@ def test_transcode_failure_never_publishes_partial_mp3_or_returns_raw(cache, mon
 
     monkeypatch.setattr(media, "_run_media_tool", failed)
     with pytest.raises(media.MediaPipelineError, match="转码失败"):
-        media.download_audio("https://www.douyin.com/video/123", "123")
+        media.download_audio("https://www.douyin.com/video/123", "123", platform="douyin")
     assert legacy.exists()
-    assert not (cache / "123.mp3").exists()
+    assert not (cache / "douyin_123.mp3").exists()
     assert not list(cache.glob("download_*"))
 
 
@@ -143,7 +143,7 @@ def test_fresh_cookie_error_uses_verified_media_and_isolated_cookiefile(cache, m
             Path(self.options["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(b"complete")
 
     monkeypatch.setattr(media, "YoutubeDL", YDL)
-    raw = media._download_raw("https://www.douyin.com/video/123", "123", cache, "ffmpeg")
+    raw = media._download_raw("https://www.douyin.com/video/123", "123", cache, "ffmpeg", platform="douyin")
     assert raw.name == "browser.mp4"
     assert Path(options_seen[0]["cookiefile"]).name == "cookies.txt"
     assert "cookiefile" not in options_seen[1]
@@ -369,7 +369,7 @@ def test_browser_fallback_streams_verified_media_after_ytdlp_rejects_cdn_url(cac
     monkeypatch.setattr(media, "YoutubeDL", YDL)
     monkeypatch.setattr(media, "_download_verified_media", stream)
 
-    result = media._download_raw("https://www.douyin.com/video/123", "123", cache, "ffmpeg")
+    result = media._download_raw("https://www.douyin.com/video/123", "123", cache, "ffmpeg", platform="douyin")
 
     assert result.name == "browser.mp4"
     assert streamed == [("https://v.douyinvod.com/media.mp4", {"User-Agent": "browser"}, [])]
@@ -424,14 +424,14 @@ def test_cancel_primary_download_does_not_start_browser_or_publish_cache(cache, 
 
     monkeypatch.setattr(media, "_run_ytdlp", interrupted)
     with pytest.raises(media.MediaDownloadCancelled):
-        media.download_audio("https://www.douyin.com/video/123", "123", cancel_check=cancel.is_set)
+        media.download_audio("https://www.douyin.com/video/123", "123", platform="douyin", cancel_check=cancel.is_set)
     assert not list(cache.iterdir())
 
 
 @pytest.mark.parametrize("item", ["../123", "123/456", "123*", ""])
 def test_invalid_ids_cannot_escape_cache_directory(cache, item):
     with pytest.raises(media.MediaPipelineError):
-        media.download_audio("https://www.douyin.com/video/123", item)
+        media.download_audio("https://www.douyin.com/video/123", item, platform="douyin")
     assert not list(cache.iterdir())
 
 
@@ -443,7 +443,7 @@ def test_real_ffmpeg_converts_legacy_wav_and_validates_mp3(cache):
     subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
                     "sine=frequency=440:duration=0.3", str(wav)], check=True, timeout=15,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    result = media.download_audio("https://www.douyin.com/video/123", "123")
+    result = media.download_audio("https://www.douyin.com/video/123", "123", platform="douyin")
     assert media._valid_mp3(result, ffmpeg)
     assert not wav.exists()
     assert not list(cache.glob("download_*"))

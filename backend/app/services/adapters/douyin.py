@@ -16,7 +16,7 @@ from app.services.adapters.base import (
 )
 from app.services.asr_service import asr_service
 from app.services.douyin_collector import collector
-from app.services.media_service import audio_cache_lease, download_audio
+from app.services.media_service import audio_cache_key, audio_cache_lease, download_audio
 from app.services.text_processing import clean_title_for_index
 from app.services.vision_service import vision_service
 
@@ -128,10 +128,11 @@ class DouyinAdapter(BasePlatformAdapter):
             raise RuntimeError("未能提取到图文正文内容")
 
         # 视频: 下载音频并 ASR
-        with audio_cache_lease(remote_item_id):
+        with audio_cache_lease(audio_cache_key("douyin", remote_item_id)):
             audio_path = download_audio(
                 f"https://www.douyin.com/video/{remote_item_id}",
                 remote_item_id,
+                platform="douyin",
             )
             if not audio_path or not audio_path.is_file():
                 raise RuntimeError("音频下载未生成可用文件")

@@ -374,6 +374,211 @@ class FavoritesService:
         snapshot = await asyncio.to_thread(zhihu_collector.sync_favorites_sync)
         return await asyncio.to_thread(self.save_snapshot_to_db, db, snapshot)
 
+    async def sync_from_youtube(self, db: Session) -> dict:
+        """同步 YouTube 收藏：WL / LL 解析页面，自建播放列表走 yt-dlp flat。
+
+        WL 和 LL 通过服务端渲染的页面读取。LL 条目缺失的时长从作品元数据补全，
+        并按配置的有效期缓存。直播不会进入知识库入库流程。
+
+        单个收藏夹失败不影响其它收藏夹；全部失败才算失败。
+        """
+        import asyncio
+
+        from app.services.youtube.client import (
+            YoutubeClientError,
+            default_client_factory,
+        )
+
+        client = default_client_factory()
+        if not client.is_logged_in:
+            raise RuntimeError("YouTube 账号未登录，请先在设置中完成登录")
+
+        collections: list[FavoriteScrapedCollection] = []
+        videos_by_id: dict[str, FavoriteScrapedVideo] = {}
+        errors: dict[str, str] = {}
+        skipped_live = 0
+        unresolved_videos: list[str] = []
+
+        def merge(items, collection_id: str) -> int:
+            """把一批条目并入快照；直播在这里被丢弃。"""
+            nonlocal skipped_live
+            accepted = 0
+            for item in items:
+                if item.is_live:
+                    skipped_live += 1
+                    continue
+                existing = videos_by_id.get(item.video_id)
+                if existing is None:
+                    videos_by_id[item.video_id] = FavoriteScrapedVideo(
+                        platform_item_id=item.video_id,
+                        url=build_canonical_url("youtube", item.video_id),
+                        title=item.title,
+                        author=item.author,
+                        duration=item.duration,
+                        collection_ids={collection_id},
+                    )
+                else:
+                    existing.collection_ids.add(collection_id)
+                    if existing.duration is None and item.duration is not None:
+                        existing.duration = item.duration
+                accepted += 1
+            return accepted
+
+        # 1) 系统收藏夹：稍后观看 / 喜欢的视频
+        for playlist_id, title, fetch in (
+            ("WL", "稍后观看", client.fetch_watch_later),
+            ("LL", "赞过的视频", client.fetch_liked),
+        ):
+            try:
+                page = await fetch()
+            except YoutubeClientError as exc:
+                errors[playlist_id] = str(exc)
+                logger.warning("YouTube 收藏夹 %s 读取失败: %s", playlist_id, exc)
+                continue
+            collections.append(
+                FavoriteScrapedCollection(
+                    platform_collection_id=playlist_id, title=title, video_count=len(page.items)
+                )
+            )
+            merge(page.items, playlist_id)
+
+        # 2) 自建播放列表：先枚举，再用 yt-dlp flat 取条目（时长齐全）
+        try:
+            playlists = await client.list_playlists()
+        except YoutubeClientError as exc:
+            errors["playlists"] = str(exc)
+            playlists = []
+        for meta in playlists:
+            try:
+                items = await asyncio.to_thread(
+                    client.fetch_playlist_videos_flat, meta.playlist_id
+                )
+            except YoutubeClientError as exc:
+                errors[meta.playlist_id] = str(exc)
+                logger.warning("YouTube 播放列表 %s 读取失败: %s", meta.playlist_id, exc)
+                continue
+            collections.append(
+                FavoriteScrapedCollection(
+                    platform_collection_id=meta.playlist_id,
+                    title=meta.title or meta.playlist_id,
+                    video_count=len(items),
+                )
+            )
+            merge(items, meta.playlist_id)
+
+        if not videos_by_id and not collections:
+            detail = "；".join(f"{key}: {value}" for key, value in errors.items()) or "无内容"
+            raise RuntimeError(f"YouTube 同步失败（{detail}）")
+
+        # 3) 时长补全：只处理"不知道时长"的条目（当前就是 LL），带 TTL
+        def drop(video_id: str) -> None:
+            """从快照里摘掉一条内容，并把所属收藏夹的计数同步减一。
+
+            计数必须跟着减：否则列表页显示"N 个"，点进去少一条，用户会以为
+            同步坏了。这不是显示问题，而是两个数字互相打架。
+            """
+            video = videos_by_id.pop(video_id, None)
+            if video is None:
+                return
+            for collection in collections:
+                if collection.platform_collection_id in video.collection_ids:
+                    collection.video_count = max(0, collection.video_count - 1)
+
+        pending = [v for v in videos_by_id.values() if v.duration is None]
+        enriched_count = 0
+        if pending:
+            enriched_count, live_ids = await self._enrich_youtube_durations(client, db, pending)
+            for video_id in live_ids:
+                # 补全时才发现是直播：同样丢弃，不写进快照。
+                if video_id in videos_by_id:
+                    skipped_live += 1
+                drop(video_id)
+
+        for video in list(videos_by_id.values()):
+            if video.duration is None:
+                unresolved_videos.append(video.platform_item_id)
+                drop(video.platform_item_id)
+
+        snapshot = FavoriteScrapeSnapshot(
+            collections=collections,
+            videos=list(videos_by_id.values()),
+            platform="youtube",
+            is_complete=not errors and not unresolved_videos,
+            invalid_count=skipped_live + len(unresolved_videos),
+        )
+        result = await asyncio.to_thread(self.save_snapshot_to_db, db, snapshot)
+        result.update({
+            "partial": bool(errors),
+            "is_complete": snapshot.is_complete,
+            "errors": errors,
+            "skipped_live": skipped_live,
+            # 时长补不上就不入库：duration=0 会被判成"图文"，然后进抖音图集分支。
+            # 宁可显式跳过并计数，也不写一条注定走错分支的记录。
+            "unresolved_duration": unresolved_videos[:50],
+            "unresolved_duration_count": len(unresolved_videos),
+            "enriched": enriched_count,
+            "summary_message": (
+                f"已同步 {result.get('videos_total', 0)} 个 YouTube 内容"
+                + (f"，跳过直播 {skipped_live} 个" if skipped_live else "")
+                + (f"，{len(unresolved_videos)} 个无法获取时长已跳过" if unresolved_videos else "")
+                + ("，部分收藏夹读取失败" if errors else "，同步已完成。")
+            ),
+        })
+        return result
+
+    async def _enrich_youtube_durations(self, client, db: Session, videos: list):
+        """补全缺失时长（YT-08）：TTL 内不重复请求，限并发、带间隔。
+
+        返回 ``(补全成功的条数, 补全时才发现是直播的 video_id 列表)``。
+        用 ``ContentItem.last_enriched_at`` 作为 TTL 依据（与 B 站同一列、同一语义），
+        所以"同一批视频反复同步"不会反复打 YouTube；补全成功的条目带
+        ``freshly_enriched``，由 ``_sync_videos_and_cache`` 写回时间戳。
+        """
+        from app.db.session import session_factory
+        from app.services.youtube.client import YoutubeClientError
+
+        ids = [video.platform_item_id for video in videos]
+        ttl_seconds = settings.youtube_enrichment_ttl_hours * 3600
+        now = _utcnow()
+        fresh_ids: set[str] = set()
+        with session_factory() as read_db:
+            rows = read_db.execute(
+                select(ContentItem.remote_item_id, ContentItem.last_enriched_at)
+                .where(ContentItem.platform == "youtube", ContentItem.remote_item_id.in_(ids))
+            ).all()
+            for remote_id, last_enriched in rows:
+                if last_enriched and (now - last_enriched).total_seconds() < ttl_seconds:
+                    fresh_ids.add(remote_id)
+
+        semaphore = asyncio.Semaphore(max(1, settings.youtube_enrichment_concurrency))
+        enriched = 0
+        live_ids: list[str] = []
+
+        async def enrich_one(video) -> None:
+            nonlocal enriched
+            if video.platform_item_id in fresh_ids:
+                # TTL 内：不重复请求，但仍然标记为"已富化"，避免下次又试。
+                video.freshly_enriched = True
+                enriched += 1
+                return
+            async with semaphore:
+                try:
+                    meta = await asyncio.to_thread(client.probe_video, video.platform_item_id)
+                except YoutubeClientError as exc:
+                    logger.info("YouTube 时长补全失败 [%s]: %s", video.platform_item_id, exc)
+                    return
+                await asyncio.sleep(settings.youtube_enrichment_interval_seconds)
+            if meta.get("is_live"):
+                live_ids.append(video.platform_item_id)
+                return
+            duration = meta.get("duration")
+            if isinstance(duration, int) and duration > 0:
+                video.duration = duration
+                video.freshly_enriched = True
+                enriched += 1
+
+        await asyncio.gather(*(enrich_one(video) for video in videos))
+        return enriched, live_ids
     def _sync_collections(
         self,
         db: Session,
@@ -559,6 +764,11 @@ class FavoritesService:
                     default_row.part_title = item.title
                     default_row.duration = item.duration
                     default_row.time_range = f"0-{item.duration}"
+                if payload.get("freshly_enriched"):
+                    # 无分P 的平台（抖音 / YouTube）走的就是这条 "default" 行。
+                    # 这里不写 last_enriched_at，那些平台的富化 TTL 就永远不会生效
+                    # ——表现为每次同步都把整批视频重新打一遍上游。
+                    item.last_enriched_at = _utcnow()
                 continue
 
             desired_keys = {

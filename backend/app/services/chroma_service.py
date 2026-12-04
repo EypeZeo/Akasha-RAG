@@ -81,7 +81,8 @@ class ChromaService:
 
     def upsert_video_chunks(self, platform_item_id: str, title: str, chunks: list[str], embeddings: list[list[float]],
                             platform: str, content_item_id: int | None = None, canonical_url: str = "",
-                            part_id: int = 0, part_index: int = 0) -> list[str]:
+                            part_id: int = 0, part_index: int = 0,
+                            start_seconds: list[float] | None = None) -> list[str]:
         # ``platform`` 是必填的位置参数（无默认值）。历史实现是
         # ``platform: str = "douyin"``，任何漏传的调用点都会把正文静默写进抖音分区；
         # 那种污染既不报错也无法事后区分。去掉默认值后，漏传会在调用点直接
@@ -90,6 +91,9 @@ class ChromaService:
             return []
         if len(chunks) != len(embeddings):
             raise ValueError("正文块与向量数量不匹配")
+        if start_seconds is not None and len(start_seconds) != len(chunks):
+            # 时间轴与切块必须一一对应；对不上就报错，而不是错位标注每一条引用。
+            raise ValueError("时间轴数量与正文块不匹配")
         # 平台 id 必须在**写入前**就规范化：集合查找已经用 canonical id，但
         # chunk_id / metadata["platform"] / 日志此前仍写原始字符串。两者不一致时
         # （例如 'DoUyIn'）向量会落进 akasha_douyin，而 search() 按 metadata
@@ -112,6 +116,7 @@ class ChromaService:
                 "remote_item_id": platform_item_id, "content_item_id": content_item_id if content_item_id is not None else 0,
                 "canonical_url": resolved_url, "part_id": part_id, "part_index": part_index,
                 "chunk_index": idx, "title": title[:500], "created_at": now_ts,
+                **({"start_sec": round(float(start_seconds[idx]), 1)} if start_seconds is not None else {}),
             } for idx in range(len(chunks))], documents=chunks)
             stale_ids = sorted(set(existing.get("ids", [])) - set(chunk_ids))
             if stale_ids:
@@ -171,6 +176,8 @@ class ChromaService:
                     "content_item_id": metadata.get("content_item_id"), "canonical_url": url,
                     "part_id": metadata.get("part_id", 0), "part_index": metadata.get("part_index", 0),
                     "title": str(metadata.get("title", "")),
+                    # 没有时间轴的旧数据这里就是 None，调用方按"无时间点"处理即可。
+                    "start_sec": metadata.get("start_sec"),
                     "score": 1.0 - float(distances[idx] if idx < len(distances) else 0.0),
                     "text": str(documents[idx] if idx < len(documents) else "")})
         candidates.sort(key=lambda item: item["score"], reverse=True)
@@ -228,6 +235,65 @@ class ChromaService:
             for platform in supported_platforms():
                 self._delete_collection_or_raise(platform)
                 self._collections[platform] = self._create_collection(platform)
+
+    def export_vectors(self, platform: str) -> list[dict]:
+        """导出某平台的全部向量（id / metadata / document / embedding）。
+
+        给知识库包使用：允许把"文本 + 向量"一起搬走，导入端就不必重新付一次
+        Embedding 费用。只读，不改任何集合。
+        """
+        facts = get_platform(platform)
+        collection = self._collection_for(facts.platform)
+        payload = collection.get(include=["metadatas", "documents", "embeddings"])
+        ids = payload.get("ids") or []
+        metadatas = payload.get("metadatas") or []
+        documents = payload.get("documents") or []
+        embeddings = payload.get("embeddings")
+        if embeddings is None:
+            # 老版本 chroma 可能不返回 embeddings；宁可报错，也不要导出一个
+            # 看起来完整、实际没有向量的包。
+            raise RuntimeError("当前向量库无法导出 embedding，请升级 chromadb")
+        records: list[dict] = []
+        for index, chunk_id in enumerate(ids):
+            embedding = embeddings[index] if index < len(embeddings) else None
+            if embedding is None:
+                continue
+            records.append({
+                "id": str(chunk_id),
+                "metadata": dict(metadatas[index] or {}) if index < len(metadatas) else {},
+                "document": str(documents[index] or "") if index < len(documents) else "",
+                "embedding": [float(value) for value in embedding],
+            })
+        return records
+
+    def import_vectors(self, platform: str, records: list[dict]) -> int:
+        """把导出的向量原样写回（不改 id、不重算 embedding）。
+
+        幂等：``id`` 是确定性的（``platform:item:part:idx``），重复导入是覆盖
+        而不是追加。``metadata["platform"]`` 会被强制改写成规范平台 id——包可能
+        来自另一台机器，不能相信里面写的平台字段。
+        """
+        if not records:
+            return 0
+        facts = get_platform(platform)
+        collection = self._collection_for(facts.platform)
+        ids, embeddings, metadatas, documents = [], [], [], []
+        for record in records:
+            chunk_id = str(record.get("id") or "").strip()
+            embedding = record.get("embedding") or []
+            if not chunk_id or not embedding:
+                continue
+            ids.append(chunk_id)
+            embeddings.append([float(value) for value in embedding])
+            metadata = dict(record.get("metadata") or {})
+            metadata["platform"] = facts.platform
+            metadatas.append(metadata)
+            documents.append(str(record.get("document") or ""))
+        if not ids:
+            return 0
+        with _write_lock:
+            collection.upsert(ids=ids, embeddings=embeddings, metadatas=metadatas, documents=documents)
+        return len(ids)
 
     def clear_platform(self, platform: str) -> None:
         """Drop and recreate only one platform's collection, leaving the others untouched.

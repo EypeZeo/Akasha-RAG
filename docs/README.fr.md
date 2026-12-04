@@ -25,6 +25,7 @@ Regroupez vos favoris de plusieurs plateformes dans une base de connaissances pe
 | Douyin | Courtes vidéos et publications image-texte |
 | Bilibili | Vidéos |
 | Zhihu | Vidéos et contenu texte/image, dont articles et réponses |
+| YouTube | Vidéos (À regarder plus tard / vidéos aimées / playlists personnelles ; sous-titres en priorité, transcription audio à défaut) |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[Favoris Douyin]
         BILI[Favoris Bilibili]
         ZH[Favoris Zhihu]
+        YT[YouTube]
     end
     DY --> DL[Téléchargement audio<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[Sous-titres disponibles]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[Notes en image<br/>Vision Qwen-VL]
     ZH --> TEXT[Texte de page<br/>articles / réponses / descriptions vidéo]
     DL --> ASR[Transcription<br/>ASR DashScope]
@@ -109,7 +114,9 @@ dans `frontend`, `npm run dev` ; puis ouvrez http://localhost:5173 .
 
 ## Déroulement
 
-1. « Se connecter par QR code » → choisissez Douyin, Bilibili ou Zhihu et terminez la connexion demandée (chaque plateforme se connecte indépendamment)
+1. « Connexion à la plateforme » → choisissez Douyin, Bilibili, Zhihu ou YouTube et terminez la connexion demandée (chaque plateforme se connecte indépendamment)
+   (les trois premières passent par un QR code ; YouTube ouvre une fenêtre de navigateur dans laquelle vous terminez vous-même la connexion Google — cet outil ne saisit jamais votre identifiant ni votre mot de passe)
+   L’écran de connexion à YouTube permet aussi d’importer une session depuis un navigateur local ou un fichier `cookies.txt`.
 2. « Synchroniser » pour récupérer vos favoris (un nouveau clic force une nouvelle collecte et indique le nombre d'ajouts/suppressions)
 3. « Ingérer » → le backend télécharge l'audio ou extrait le texte des images → transcrit → génère les embeddings (progression en direct)
 4. Posez vos questions dans le panneau de chat ; « Exporter » produit du Word/Excel/Markdown/PPT/PDF à partir du contenu ingéré
@@ -161,6 +168,9 @@ backend/
 │     ├─ llm_service.py           chat DeepSeek + embeddings DashScope
 │     ├─ rag_service.py           récupération + génération
 │     ├─ knowledge_service.py     orchestration du pipeline d'ingestion
+│     ├─ media_archive_service.py archivage des vidéos d'origine (yt-dlp) + purge LRU
+│     ├─ package_export_service.py / package_import_service.py   export / validation / import de packages
+│     ├─ youtube/                 analyse des pages YouTube, client, extracteur de contenu
 │     ├─ worker.py                file d'attente d'ingestion en arrière-plan
 │     ├─ export_worker.py         tâche d'export par lot en arrière-plan
 │     └─ batch_export_service.py / markdown_export.py   export multi-format
@@ -205,6 +215,16 @@ version.txt                        source unique de la version (gérée par rele
 | GET | `/api/knowledge/export/batch/{task_id}` | Obtenir une tâche d'export |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | Télécharger un export par lot |
 | POST | `/api/system/pick-directory` | Sélecteur de dossier natif |
+| POST | `/api/auth/youtube/login/start` | Ouvrir une fenêtre de navigateur pour démarrer la connexion YouTube |
+| GET | `/api/auth/youtube/login/status` | Obtenir l'état de connexion YouTube |
+| POST | `/api/auth/youtube/logout` | Déconnecter YouTube |
+| POST | `/api/knowledge/archive/{content_item_id}` | Télécharger et archiver la vidéo d'origine (à activer dans les paramètres) |
+| GET | `/api/knowledge/archive/stats` | Espace occupé par l'archive et quota |
+| POST | `/api/knowledge/package/export` | Exporter un package de base de connaissances `.akasha` |
+| POST | `/api/knowledge/package/validate` | Valider un package en lecture seule |
+| POST | `/api/knowledge/package/import` | Importer un package de base de connaissances |
+| GET | `/api/settings/archive` | Lire les réglages d'archivage média et l'usage |
+| PUT | `/api/settings/archive` | Modifier l'activation de l'archive / la qualité maximale / le quota |
 | POST | `/api/chat/ask` | Poser une question |
 | POST | `/api/chat/ask/stream` | Poser une question en flux |
 | GET | `/api/chat/sessions` | Lister les sessions de chat |

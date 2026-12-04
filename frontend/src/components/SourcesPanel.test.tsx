@@ -397,6 +397,25 @@ describe('SourcesPanel expanded video list & search', () => {
     expect(screen.queryByText('Unknown duration video')).toBeNull();
   });
 
+  it('starts a browser download after preparing an archived video', async () => {
+    const url = '/api/knowledge/archive/1/download';
+    vi.mocked(api.listCollectionVideos).mockResolvedValue({
+      success: true, items: [makeVideo({ platform: 'youtube' })], total: 1,
+    });
+    vi.mocked(api.archiveContentItem).mockResolvedValue({ success: true, status: 'ready' });
+    vi.mocked(api.archivedVideoDownloadUrl).mockReturnValue(url);
+    const download = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      download(this.getAttribute('href'));
+    });
+    setup();
+    await screen.findByText('Test Collection');
+    clickCollection('Test Collection');
+    fireEvent.click(await screen.findByRole('button', { name: TRANSLATIONS.en.archiveVideoTooltip }));
+    await waitFor(() => expect(download).toHaveBeenCalledWith(url));
+    expect(api.archiveContentItem).toHaveBeenCalledWith(1);
+  });
+
   it('uses platform-scoped status counts for the synthetic all-favorites row', async () => {
     useWorkspaceStore.setState({ selectedPlatform: 'zhihu' });
     vi.mocked(api.listCollections).mockResolvedValue({

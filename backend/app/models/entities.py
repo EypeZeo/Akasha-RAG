@@ -445,6 +445,52 @@ FavoriteVideo = ContentItem
 VideoCache = IngestionItem
 
 
+class MediaAsset(Base):
+    """本地媒体归档（原视频 / 音频 / 字幕 / 封面）。
+
+    为什么单独一张表而不是往 ``ContentItem`` 加列：一个内容项可以有多种媒体
+    （原片、抽出的音频、字幕文件），而且它们的大小、哈希、存在性各自独立——
+    合成一列会让"视频被清理了但音频还在"这种状态无法表达。
+
+    ``sha256`` 用于跨平台去重与损坏检测；``path`` 是**相对**于
+    ``settings.media_archive_dir`` 的路径，绝不存绝对路径（迁移目录后仍可用，
+    也避免把用户的家目录结构写进导出包）。
+    """
+
+    __tablename__ = "media_assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    content_item_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("content_items.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="video")
+    """``video`` / ``audio`` / ``subtitle`` / ``thumbnail``"""
+
+    path: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
+    """相对 ``media_archive_dir`` 的路径；绝不放绝对路径。"""
+
+    bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    container: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    """``pending`` / ``ready`` / ``missing`` / ``failed``"""
+
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=func.now())
+    last_access_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
+
+    content_item: Mapped["ContentItem"] = relationship("ContentItem")
+
+    __table_args__ = (
+        UniqueConstraint("content_item_id", "kind", name="uq_media_asset_item_kind"),
+        Index("ix_media_assets_kind_status", "kind", "status"),
+    )
+
+    def __repr__(self) -> str:
+        return (f"<MediaAsset id={self.id} kind='{self.kind}' "
+                f"item={self.content_item_id} status='{self.status}'>")
+
+
 class ChatSession(Base):
     """
     对话会话

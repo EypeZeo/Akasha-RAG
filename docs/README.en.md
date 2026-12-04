@@ -25,6 +25,7 @@ Aggregate favorites from supported platforms into one searchable, conversational
 | Douyin | Short videos and image-text posts |
 | Bilibili | Videos |
 | Zhihu | Videos and text/image content, including articles and answers |
+| YouTube | Videos (Watch Later / liked videos / your own playlists; subtitles first, speech transcription when there are none) |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[Douyin favorites]
         BILI[Bilibili favorites]
         ZH[Zhihu favorites]
+        YT[YouTube]
     end
     DY --> DL[Download audio<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[Available captions]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[Image notes<br/>Qwen-VL vision]
     ZH --> TEXT[Page text<br/>articles / answers / video descriptions]
     DL --> ASR[Transcription<br/>DashScope ASR]
@@ -108,7 +113,9 @@ in `frontend`, `npm run dev`; then open http://localhost:5173 .
 
 ## Workflow
 
-1. "Scan to log in" → choose Douyin, Bilibili, or Zhihu and complete the prompted login flow (each platform logs in independently)
+1. "Platform login" → choose Douyin, Bilibili, Zhihu, or YouTube and complete the prompted login flow (each platform logs in independently)
+   (the first three use a QR code; YouTube opens a browser window where you complete the Google sign-in yourself — this tool never fills in your account or password)
+   The YouTube login screen can also import an existing session from a local browser or a `cookies.txt` file.
 2. "Sync" to pull your favorites (clicking it again forces a fresh scrape and reports how many were added/removed)
 3. "Ingest" → the backend downloads audio or extracts image text → transcribes → embeds (live progress)
 4. Ask questions in the chat panel; "Export" produces Word/Excel/Markdown/PPT/PDF from ingested content
@@ -160,6 +167,9 @@ backend/
 │     ├─ llm_service.py           DeepSeek chat + DashScope embeddings
 │     ├─ rag_service.py           retrieval + generation
 │     ├─ knowledge_service.py     ingestion pipeline orchestration
+│     ├─ media_archive_service.py original-video archiving (yt-dlp) + LRU cleanup
+│     ├─ package_export_service.py / package_import_service.py  knowledge-base package export / validate / import
+│     ├─ youtube/                 YouTube page parsing, client, body extractor
 │     ├─ worker.py                ingestion background queue
 │     ├─ export_worker.py         batch-export background task
 │     └─ batch_export_service.py / markdown_export.py   multi-format export
@@ -204,6 +214,16 @@ version.txt                        single source of truth for the version (maint
 | GET | `/api/knowledge/export/batch/{task_id}` | Get a batch export task |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | Download a batch export |
 | POST | `/api/system/pick-directory` | Native folder picker |
+| POST | `/api/auth/youtube/login/start` | Open a browser window to start the YouTube login |
+| GET | `/api/auth/youtube/login/status` | Get YouTube login status |
+| POST | `/api/auth/youtube/logout` | Log out of YouTube |
+| POST | `/api/knowledge/archive/{content_item_id}` | Download and archive the original video (must be enabled in settings) |
+| GET | `/api/knowledge/archive/stats` | Archive storage usage and quota |
+| POST | `/api/knowledge/package/export` | Export a `.akasha` knowledge-base package |
+| POST | `/api/knowledge/package/validate` | Validate a knowledge-base package read-only |
+| POST | `/api/knowledge/package/import` | Import a knowledge-base package |
+| GET | `/api/settings/archive` | Read media-archive settings and usage |
+| PUT | `/api/settings/archive` | Change the archive toggle / quality cap / quota |
 | POST | `/api/chat/ask` | Ask a question |
 | POST | `/api/chat/ask/stream` | Ask a streaming question |
 | GET | `/api/chat/sessions` | List chat sessions |
