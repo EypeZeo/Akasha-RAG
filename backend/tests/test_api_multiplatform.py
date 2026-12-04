@@ -147,10 +147,17 @@ def test_favorites_sync_routes_zhihu_to_its_collector(client):
 def test_all_sync_skips_zhihu_when_the_local_session_is_missing(client):
     douyin_result = {"videos_total": 1, "videos_count": 1, "notes_count": 0, "invalid_count": 0}
     bilibili_result = {"videos_total": 1, "invalid_count": 0}
+    youtube_result = {"videos_total": 0, "videos_count": 0, "notes_count": 0,
+                      "invalid_count": 0, "partial": False, "summary_message": ""}
+
+    def login_error(platform: str):
+        return "知乎未登录，请先完成登录" if platform == "zhihu" else None
+
     with patch("app.services.favorites_service.favorites_service.sync_from_douyin", AsyncMock(return_value=douyin_result)), \
          patch("app.services.favorites_service.favorites_service.sync_from_bilibili", AsyncMock(return_value=bilibili_result)), \
          patch("app.services.favorites_service.favorites_service.sync_from_zhihu", AsyncMock()) as sync_zhihu, \
-         patch("app.api.routes.favorites._all_sync_login_error", AsyncMock(side_effect=[None, None, "知乎未登录，请先完成登录"])), \
+         patch("app.services.favorites_service.favorites_service.sync_from_youtube", AsyncMock(return_value=youtube_result)), \
+         patch("app.api.routes.favorites._all_sync_login_error", AsyncMock(side_effect=login_error)), \
          patch("app.api.routes.favorites.zhihu_collector.get_status", return_value={"status": "idle"}):
         response = client.post("/api/favorites/sync?platform=all")
 
@@ -166,11 +173,9 @@ def test_all_sync_skips_all_unauthenticated_platforms_before_collecting(client):
     with patch("app.services.favorites_service.favorites_service.sync_from_douyin", AsyncMock()) as douyin, \
          patch("app.services.favorites_service.favorites_service.sync_from_bilibili", AsyncMock()) as bilibili, \
          patch("app.services.favorites_service.favorites_service.sync_from_zhihu", AsyncMock()) as zhihu, \
-         patch("app.api.routes.favorites._all_sync_login_error", AsyncMock(side_effect=[
-             "抖音未登录，请先完成登录",
-             "哔哩哔哩未登录，请先完成登录",
-             "知乎未登录，请先完成登录",
-         ])):
+         patch("app.services.favorites_service.favorites_service.sync_from_youtube", AsyncMock()) as youtube, \
+         patch("app.api.routes.favorites._all_sync_login_error",
+               AsyncMock(side_effect=lambda platform: f"{platform} 未登录，请先完成登录")):
         response = client.post("/api/favorites/sync?platform=all")
 
     body = response.json()
@@ -178,9 +183,11 @@ def test_all_sync_skips_all_unauthenticated_platforms_before_collecting(client):
     assert body["success"] is False
     assert body["partial"] is True
     assert all(not result["success"] for result in body["platform_results"].values())
+    assert set(body["platform_results"]) == {"douyin", "bilibili", "zhihu", "youtube"}
     douyin.assert_not_awaited()
     bilibili.assert_not_awaited()
     zhihu.assert_not_awaited()
+    youtube.assert_not_awaited()
 
 
 def test_collection_status_counts_keeps_the_synthetic_all_row_platform_scoped(client):

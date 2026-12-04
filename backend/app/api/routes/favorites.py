@@ -45,6 +45,11 @@ async def _all_sync_login_error(platform: str) -> str | None:
         if platform == "zhihu":
             status = zhihu_collector.get_status()
             return None if status.get("status") in {"logged_in", "syncing"} else "知乎未登录，请先完成登录"
+        if platform == "youtube":
+            from app.services.youtube_collector import youtube_collector
+
+            status = youtube_collector.get_status()
+            return None if status.get("status") == "logged_in" else "YouTube 未登录，请先完成登录"
     except Exception:
         # A damaged local session must not prevent the other platforms from
         # syncing, or hide their already committed successful results.
@@ -97,6 +102,9 @@ async def sync_favorites(
                 summary_msg += f"，已跳过 {invalid_count} 个无效条目"
             result["summary_message"] = summary_msg + "，同步已完成。"
             return {"success": True, **result}
+        elif platform == "youtube":
+            result = await favorites_service.sync_from_youtube(db)
+            return {"success": True, **result}
         elif platform == "douyin":
             result = await favorites_service.sync_from_douyin(db)
             total = result.get("videos_total", 0)
@@ -114,9 +122,9 @@ async def sync_favorites(
                 summary_msg = f"已同步 {total} 个内容，其中来自抖音平台 {v_cnt} 个视频内容、{n_cnt} 个图文内容，同步已完成。"
             result["summary_message"] = summary_msg
             return {"success": True, **result}
-        else:
+        elif platform == "all":
             results = []
-            r1, r2, r3 = None, None, None
+            r1, r2, r3, r4 = None, None, None, None
             platform_results: dict[str, dict] = {}
             douyin_error = await _all_sync_login_error("douyin")
             if douyin_error:
@@ -158,6 +166,21 @@ async def sync_favorites(
                     db.rollback()
                     logger.warning("全部同步时知乎失败: %s", e)
                     platform_results["zhihu"] = {"success": False, "message": str(e)}
+            youtube_error = await _all_sync_login_error("youtube")
+            if youtube_error:
+                platform_results["youtube"] = {"success": False, "message": youtube_error}
+            else:
+                try:
+                    r4 = await favorites_service.sync_from_youtube(db)
+                    results.append(r4)
+                    platform_results["youtube"] = {
+                        "success": True, "partial": bool(r4.get("partial")),
+                        "message": r4.get("summary_message", ""),
+                    }
+                except Exception as e:
+                    db.rollback()
+                    logger.warning("全部同步时YouTube失败: %s", e)
+                    platform_results["youtube"] = {"success": False, "message": str(e)}
 
             parts = []
             total_synced = 0
@@ -201,6 +224,16 @@ async def sync_favorites(
                 removed_notes += r3.get("removed_notes", 0)
                 parts.append(f"来自知乎平台 {zhihu_articles} 个文章/回答")
 
+            if r4:
+                youtube_total = r4.get("videos_total", 0)
+                total_synced += youtube_total
+                total_invalid += r4.get("invalid_count", 0)
+                added_videos += r4.get("added_videos", 0)
+                removed_videos += r4.get("removed_videos", 0)
+                added_notes += r4.get("added_notes", 0)
+                removed_notes += r4.get("removed_notes", 0)
+                parts.append(f"来自 YouTube 平台 {youtube_total} 个内容")
+
             prefix = f"已同步 {total_synced} 个内容"
             mid = ("，其中" + "，".join(parts)) if parts else ""
             inv_str = f"，已失效视频 {total_invalid} 个无法同步" if total_invalid > 0 else ""
@@ -221,6 +254,14 @@ async def sync_favorites(
                 "added_notes": added_notes,
                 "removed_notes": removed_notes,
                 "summary_message": summary_msg,
+            }
+        else:
+            # 已在 platform_registry 登记、但同步链路尚未接入的平台（当前是 youtube）。
+            # 历史实现把这段写成裸 ``else`` 当作 "all"：一旦注册表多出一个平台，
+            # ``sync?platform=youtube`` 会**悄悄同步另外三个平台**并返回 success。
+            return {
+                "success": False,
+                "message": f"{platform} 的收藏夹同步尚未接入，请不要使用 platform=all 代替",
             }
     except Exception as exc:
         # DATA-01: sync_from_douyin/sync_from_bilibili may have already

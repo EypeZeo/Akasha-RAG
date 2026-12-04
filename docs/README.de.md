@@ -25,6 +25,7 @@ Fasse Favoriten aus mehreren Plattformen zu einer durchsuchbaren, dialogfähigen
 | Douyin | Kurzvideos und Bild-Text-Beiträge |
 | Bilibili | Videos |
 | Zhihu | Videos sowie Text- und Bildinhalte, einschließlich Artikeln und Antworten |
+| YouTube | Videos (Später ansehen / gelikte Videos / eigene Playlists; Untertitel zuerst, ohne Untertitel Spracherkennung) |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[Douyin-Favoriten]
         BILI[Bilibili-Favoriten]
         ZH[Zhihu-Favoriten]
+        YT[YouTube]
     end
     DY --> DL[Audio-Download<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[Verfügbare Untertitel]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[Bildnotizen<br/>Qwen-VL Vision]
     ZH --> TEXT[Seitentext<br/>Artikel / Antworten / Videobeschreibungen]
     DL --> ASR[Transkription<br/>DashScope ASR]
@@ -109,7 +114,9 @@ in `frontend` `npm run dev`; dann http://localhost:5173 öffnen.
 
 ## Ablauf
 
-1. „Per QR-Code anmelden" → Douyin, Bilibili oder Zhihu auswählen und den angezeigten Anmeldevorgang abschließen (jede Plattform meldet sich unabhängig an)
+1. „Plattform-Anmeldung" → Douyin, Bilibili, Zhihu oder YouTube auswählen und den angezeigten Anmeldevorgang abschließen (jede Plattform meldet sich unabhängig an)
+   (die ersten drei laufen über einen QR-Code; YouTube öffnet ein Browserfenster, in dem du die Google-Anmeldung selbst abschließt — dieses Tool trägt nie deine Zugangsdaten ein)
+   Auf der YouTube-Anmeldeseite lässt sich auch eine bestehende Sitzung aus einem lokalen Browser oder einer `cookies.txt`-Datei importieren.
 2. „Synchronisieren", um die Favoriten zu laden (erneuter Klick erzwingt eine neue Erfassung und meldet Anzahl der Hinzugefügten/Entfernten)
 3. „Einlesen" → das Backend lädt Audio oder extrahiert Bildtext → transkribiert → erzeugt Embeddings (Live-Fortschritt)
 4. Fragen im Chat-Panel stellen; „Exportieren" erzeugt Word/Excel/Markdown/PPT/PDF aus den eingelesenen Inhalten
@@ -161,6 +168,9 @@ backend/
 │     ├─ llm_service.py           DeepSeek-Chat + DashScope-Embeddings
 │     ├─ rag_service.py           Retrieval + Generierung
 │     ├─ knowledge_service.py     Orchestrierung der Einlese-Pipeline
+│     ├─ media_archive_service.py Archivierung der Originalvideos (yt-dlp) + LRU-Bereinigung
+│     ├─ package_export_service.py / package_import_service.py   Export / Prüfung / Import von Wissensdatenbank-Paketen
+│     ├─ youtube/                 YouTube-Seitenanalyse, Client, Inhaltsextraktor
 │     ├─ worker.py                Hintergrund-Queue für die Einlesung
 │     ├─ export_worker.py         Hintergrund-Task für Batch-Export
 │     └─ batch_export_service.py / markdown_export.py   Multi-Format-Export
@@ -205,6 +215,16 @@ version.txt                        einzige Quelle der Version (von release-pleas
 | GET | `/api/knowledge/export/batch/{task_id}` | Batch-Exportstatus abrufen |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | Batch-Export herunterladen |
 | POST | `/api/system/pick-directory` | Nativer Ordner-Auswahldialog |
+| POST | `/api/auth/youtube/login/start` | Browserfenster öffnen und YouTube-Anmeldung starten |
+| GET | `/api/auth/youtube/login/status` | YouTube-Anmeldestatus abrufen |
+| POST | `/api/auth/youtube/logout` | Von YouTube abmelden |
+| POST | `/api/knowledge/archive/{content_item_id}` | Originalvideo herunterladen und archivieren (muss in den Einstellungen aktiviert sein) |
+| GET | `/api/knowledge/archive/stats` | Belegter Archivspeicher und Kontingent |
+| POST | `/api/knowledge/package/export` | Ein `.akasha`-Wissensdatenbank-Paket exportieren |
+| POST | `/api/knowledge/package/validate` | Ein Paket schreibgeschützt prüfen |
+| POST | `/api/knowledge/package/import` | Ein Wissensdatenbank-Paket importieren |
+| GET | `/api/settings/archive` | Medienarchiv-Einstellungen und Nutzung lesen |
+| PUT | `/api/settings/archive` | Archiv-Schalter / Qualitätsgrenze / Kontingent ändern |
 | POST | `/api/chat/ask` | Frage stellen |
 | POST | `/api/chat/ask/stream` | Streaming-Frage stellen |
 | GET | `/api/chat/sessions` | Chat-Sitzungen auflisten |

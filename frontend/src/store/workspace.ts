@@ -9,7 +9,10 @@ import { create } from 'zustand';
  * transcript / draft / streaming refs here so a tab switch never loses them.
  */
 export type WorkspaceTab = 'sources' | 'chat' | 'developer';
-export type Platform = 'all' | 'douyin' | 'bilibili' | 'zhihu';
+import type { Platform as ApiPlatform } from '../api';
+
+/** 平台范围（含 all）。定义在 api.ts，这里只做再导出，避免再加平台时两处各改一遍。 */
+export type Platform = ApiPlatform;
 
 interface WorkspaceState {
   activeTab: WorkspaceTab;

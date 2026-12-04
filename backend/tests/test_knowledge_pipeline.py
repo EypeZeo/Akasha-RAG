@@ -60,8 +60,9 @@ def pipeline(tmp_path, monkeypatch):
 
     monkeypatch.setattr(media_module, "audio_cache_lease", lease, raising=False)
 
-    def download(url, item_id, cancel_check=None):
-        assert item_id in active_leases
+    def download(url, item_id, *, platform="", cancel_check=None):
+        # 租约键带平台前缀（douyin_1001）；这正是 YT-06 要保证的命名空间。
+        assert media_module.audio_cache_key(platform, item_id) in active_leases
         assert getattr(database_lease, "count", 0) == 0
         assert callable(cancel_check)
         path = tmp_path / f"{item_id}.mp3"
@@ -72,7 +73,8 @@ def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(knowledge_module, "download_audio", downloader)
 
     def transcribe(path, **_):
-        assert path.stem in active_leases
+        # 文件名仍是裸 id，租约键带平台前缀：按后缀匹配，避免把命名空间写死进断言。
+        assert any(key.endswith(path.stem) for key in active_leases)
         assert getattr(database_lease, "count", 0) == 0
         return "这是音频中提取出的有效正文，用于验证断点续传和事务释放。"
 

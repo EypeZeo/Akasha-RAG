@@ -4,15 +4,21 @@
 提供收藏夹一键入库、入库进度查询、知识库统计、视频内容导出等接口。
 """
 import logging
+import os
+import pathlib
+import tempfile
+from email.utils import formatdate
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+import anyio
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.entities import CollectionItemRelation, ContentItem, IngestionItem, VideoCache
 from app.services.batch_export_service import batch_export_service
@@ -478,3 +484,189 @@ def _clear_all_knowledge_sync(db: Session, body: ClearAllRequest) -> dict:
             # 不会因为"已经清过一次"而报错或产生副作用。
             "chroma_cleared": chroma_cleared,
         }
+
+
+# ======================================================================
+# 知识库包（.akasha）导出 / 校验 / 导入
+# ======================================================================
+class PackageExportRequest(BaseModel):
+    """导出参数。``platforms`` 为空表示全部已登记平台。"""
+
+    platforms: list[PlatformFilter] | None = Field(default=None, max_length=16)
+    include_vectors: bool = True
+    include_media: bool = False
+
+
+async def _save_request_body(request: Request, destination: Path) -> int:
+    """把请求体流式写进临时文件，并按配置上限截断（超限直接 413）。
+
+    用裸 body 而不是 multipart：本项目没有 python-multipart 依赖，而上传的本来
+    就只有一个 zip 文件，多一层表单解析只是多一个攻击面。
+    """
+    limit = settings.package_import_max_bytes
+    written = 0
+    async with await anyio.open_file(destination, "wb") as handle:
+        async for chunk in request.stream():
+            written += len(chunk)
+            if written > limit:
+                raise HTTPException(status_code=413, detail=f"包体积超过上限（{limit} 字节）")
+            await handle.write(chunk)
+    if written == 0:
+        raise HTTPException(status_code=400, detail="请求体为空")
+    return written
+
+
+@router.post("/package/export")
+def export_knowledge_package(
+    body: PackageExportRequest,
+    background: BackgroundTasks,
+):
+    """把知识库打包成 .akasha 并直接下载。"""
+    from app.services.package_export_service import PackageExportError, build_package
+
+    platforms = None
+    if body.platforms and "all" not in body.platforms:
+        platforms = [str(item) for item in body.platforms]
+    try:
+        path = build_package(
+            platforms=platforms,
+            include_vectors=body.include_vectors,
+            include_media=body.include_media,
+        )
+    except PackageExportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # 产物是临时文件：响应发完就删，避免临时目录越积越多。
+    background.add_task(lambda: pathlib.Path(path).unlink(missing_ok=True))
+    return FileResponse(
+        path, media_type="application/zip",
+        filename=pathlib.Path(path).name,
+    )
+
+
+@router.post("/package/validate")
+async def validate_knowledge_package(request: Request):
+    """只读校验一个包：结构、哈希、体积、向量兼容性。不写任何东西。"""
+    from app.services.package_import_service import PackageImportError, inspect_package
+
+    with tempfile.TemporaryDirectory(prefix="akasha_pkg_") as work:
+        target = pathlib.Path(work) / "upload.akasha"
+        await _save_request_body(request, target)
+        try:
+            inspection = await run_in_threadpool(inspect_package, target)
+        except PackageImportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": inspection.ok, **inspection.as_dict()}
+
+
+@router.post("/package/import")
+async def import_knowledge_package(request: Request, mode: str = Query("merge")):
+    """导入一个包（``mode=merge`` 为当前唯一支持的模式）。
+
+    导入在**线程池**里跑：可能写上万行与上百 MB 向量，不能占着事件循环。
+    """
+    from app.services.package_import_service import PackageImportError, import_package
+
+    with tempfile.TemporaryDirectory(prefix="akasha_import_") as work:
+        target = pathlib.Path(work) / "upload.akasha"
+        await _save_request_body(request, target)
+        try:
+            report = await run_in_threadpool(import_package, target, mode=mode)
+        except PackageImportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, **report}
+
+
+# ======================================================================
+# 媒体归档（P4 / YT-14）
+# ======================================================================
+@router.get("/archive/stats")
+def archive_stats_route():
+    """归档占用与配额。"""
+    from app.services.media_archive_service import MediaArchiveError, archive_stats
+
+    try:
+        return {"success": True, **archive_stats()}
+    except MediaArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/archive/cleanup")
+def cleanup_archive():
+    """按最久未访问（LRU）清理归档，直到回到配额以内。"""
+    from app.services.media_archive_service import MediaArchiveError, evict_lru
+
+    try:
+        return {"success": True, **evict_lru()}
+    except MediaArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/archive/{content_item_id}")
+def archive_content_item(content_item_id: int, db: Session = Depends(get_db), reuse: bool = False):
+    """把一条内容的原视频下载到本地归档（默认关闭，需在设置里开启）。"""
+    from app.services.media_archive_service import MediaArchiveError, archive_video, archived_video_path
+    from app.services.platform_registry import build_canonical_url
+
+    item = db.get(ContentItem, content_item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="内容不存在")
+    if item.content_kind == "note":
+        raise HTTPException(status_code=400, detail="该作品没有可归档的视频")
+    if reuse and archived_video_path(content_item_id) is not None:
+        return {"success": True, "status": "ready"}
+    url = build_canonical_url(item.platform, item.remote_item_id, fallback_url=item.canonical_url)
+    if not url:
+        raise HTTPException(status_code=400, detail="该平台没有可构造的作品链接，无法归档")
+    try:
+        result = archive_video(
+            content_item_id, url,
+            platform=item.platform, platform_item_id=item.remote_item_id,
+        )
+    except MediaArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": result.get("status") == "ready", **result}
+
+
+class _ArchivedVideoResponse(FileResponse):
+    def set_stat_headers(self, stat_result: os.stat_result) -> None:
+        self.headers.setdefault("content-length", str(stat_result.st_size))
+        self.headers.setdefault("last-modified", formatdate(stat_result.st_mtime, usegmt=True))
+        self.headers.setdefault("etag", f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"')
+
+
+@router.get("/archive/{content_item_id}/download")
+def download_archived_item(content_item_id: int):
+    """将已归档的视频发送给浏览器，并更新最近访问时间。"""
+    from app.services.media_archive_service import archived_video_path, touch_asset
+
+    path = archived_video_path(content_item_id)
+    if path is None:
+        raise HTTPException(status_code=404, detail="没有可下载的归档视频")
+    try:
+        stat_result = path.stat()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="没有可下载的归档视频") from exc
+    touch_asset(content_item_id)
+    return _ArchivedVideoResponse(
+        path,
+        stat_result=stat_result,
+        media_type="application/octet-stream",
+        filename=f"video-{content_item_id}.mp4",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/archive/{content_item_id}/touch")
+def touch_archived_item(content_item_id: int):
+    """标记"最近访问"，避免 LRU 把常看的内容先清掉。"""
+    from app.services.media_archive_service import touch_asset
+
+    return {"success": touch_asset(content_item_id)}
+
+
+@router.delete("/archive/{content_item_id}")
+def delete_archived_item(content_item_id: int):
+    """删除归档文件与记录（不影响正文与向量）。"""
+    from app.services.media_archive_service import delete_asset
+
+    return {"success": delete_asset(content_item_id)}

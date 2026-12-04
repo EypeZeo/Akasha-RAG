@@ -28,7 +28,10 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 // ---- Auth ----
 
-export type PlatformKind = 'douyin' | 'bilibili' | 'zhihu';
+export type PlatformKind = 'douyin' | 'bilibili' | 'zhihu' | 'youtube';
+
+/** 查询/筛选用的平台范围：所有已知平台 + `all`。 */
+export type Platform = 'all' | PlatformKind;
 
 export interface PlatformInfo {
   platform: PlatformKind;
@@ -161,8 +164,187 @@ export async function zhihuLogout(): Promise<{ success: boolean; message: string
   return request('/auth/zhihu/logout', { method: 'POST' });
 }
 
+export async function youtubeLoginStart(): Promise<{ success: boolean; message: string; status: string }> {
+  return request('/auth/youtube/login/start', { method: 'POST' });
+}
+
+export async function youtubeLoginStatus(): Promise<{
+  status: string;
+  message: string;
+  nickname?: string;
+  avatar_url?: string;
+}> {
+  return request('/auth/youtube/login/status');
+}
+
+export async function youtubeLoginCancel(): Promise<{ success: boolean; message: string; status: string }> {
+  return request('/auth/youtube/login/cancel', { method: 'POST' });
+}
+
+/**
+ * 从用户导出的 cookies.txt 导入登录态。
+ *
+ * 用裸文本 body：这是**唯一**在 Windows 上绕开 Chrome/Edge App-Bound Encryption
+ * 的通道（yt-dlp 的 --cookies-from-browser 在那里会直接失败）。
+ */
+export async function youtubeImportCookies(text: string): Promise<{ success: boolean; message: string; status: string }> {
+  const res = await fetch(`${BASE}/auth/youtube/import-cookies`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', ...CLIENT_HEADERS },
+    body: text,
+  });
+  const body = await res.json().catch(() => ({ success: false, message: `HTTP ${res.status}` }));
+  return body as { success: boolean; message: string; status: string };
+}
+
+export interface BrowserCookieSource {
+  id: string;
+  label: string;
+  installed: boolean;
+}
+
+/** 列出可尝试的本机浏览器（只做安装探测，不读取数据）。 */
+export async function getYoutubeBrowserSources(): Promise<{
+  success: boolean; browsers: BrowserCookieSource[]; hint?: string;
+}> {
+  return request('/auth/youtube/browser-cookies');
+}
+
+/** 从本机浏览器导入登录态（best-effort：失败原因由后端分类后返回）。 */
+export async function importYoutubeFromBrowser(
+  browser: string,
+): Promise<{ success: boolean; message: string; status: string }> {
+  return request(`/auth/youtube/browser-cookies/import?browser=${encodeURIComponent(browser)}`, { method: 'POST' });
+}
+
+export async function youtubeWindowShow(): Promise<{ success: boolean; message: string }> {
+  return request('/auth/youtube/window/show', { method: 'POST' });
+}
+
+export async function youtubeLogout(): Promise<{ success: boolean; message: string }> {
+  return request('/auth/youtube/logout', { method: 'POST' });
+}
+
 export async function logoutAll(): Promise<{ success: boolean; platforms: Record<string, { success: boolean; message: string }> }> {
   return request('/auth/logout-all', { method: 'POST' });
+}
+
+// ---- 媒体归档 / 知识库包（P4）----
+
+export interface ArchiveUsage {
+  asset_count?: number;
+  total_bytes?: number;
+  by_kind?: Record<string, { count: number; bytes: number }>;
+  quota_bytes?: number;
+  over_quota?: boolean;
+}
+
+export interface ArchiveSettings {
+  success: boolean;
+  enabled: boolean;
+  max_height: number;
+  quota_gb: number;
+  usage?: ArchiveUsage;
+  usage_error?: string;
+  single_file_max_bytes?: number;
+}
+
+export async function getArchiveSettings(): Promise<ArchiveSettings> {
+  return request('/settings/archive');
+}
+
+export async function updateArchiveSettings(
+  payload: { enabled?: boolean; max_height?: number; quota_gb?: number },
+): Promise<ArchiveSettings> {
+  return request('/settings/archive', { method: 'PUT', body: JSON.stringify(payload) });
+}
+
+export async function cleanupArchive(): Promise<{ success: boolean; deleted?: number; freed_bytes?: number }> {
+  return request('/knowledge/archive/cleanup', { method: 'POST' });
+}
+
+export interface PackageValidation {
+  success: boolean;
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  counts: Record<string, number>;
+  vector_mode: 'reuse' | 'rebuild';
+  platforms: string[];
+}
+
+export interface PackageImportResult {
+  success: boolean;
+  content_items: number;
+  collections: number;
+  parts: number;
+  vectors_imported: number;
+  vector_mode: 'reuse' | 'rebuild';
+  warnings: string[];
+}
+
+/**
+ * 下载 `.akasha` 知识库包。
+ *
+ * 不走 `request()`：那个 helper 假定响应是 JSON，而这里要的是二进制。
+ */
+export async function exportKnowledgePackage(
+  payload: { platforms?: string[]; include_vectors?: boolean; include_media?: boolean },
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(`${BASE}/knowledge/package/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...CLIENT_HEADERS },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`${res.status}: ${await res.text().catch(() => 'Unknown error')}`);
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename\*?=UTF-8''([^;]+)|filename="?([^";]+)"?/i);
+  const filename = decodeURIComponent(match?.[1] || match?.[2] || 'akasha-package.akasha');
+  return { blob: await res.blob(), filename };
+}
+
+/** 只读校验：把 zip 原样作为请求体上传（后端用裸 body，不是 multipart）。 */
+export async function validateKnowledgePackage(file: Blob): Promise<PackageValidation> {
+  const res = await fetch(`${BASE}/knowledge/package/validate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', ...CLIENT_HEADERS },
+    body: file,
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${res.status}: ${text}`);
+  return JSON.parse(text) as PackageValidation;
+}
+
+export async function importKnowledgePackage(file: Blob): Promise<PackageImportResult> {
+  const res = await fetch(`${BASE}/knowledge/package/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', ...CLIENT_HEADERS },
+    body: file,
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${res.status}: ${text}`);
+  return JSON.parse(text) as PackageImportResult;
+}
+
+export async function archiveContentItem(
+  contentItemId: number,
+): Promise<{ success: boolean; status?: string; path?: string; bytes?: number; error?: string }> {
+  const res = await fetch(`${BASE}/knowledge/archive/${contentItemId}?reuse=true`, {
+    method: 'POST', headers: CLIENT_HEADERS,
+  });
+  const body = await res.json();
+  if (!res.ok) {
+    return { success: false, error: typeof body.detail === 'string' ? body.detail : undefined };
+  }
+  return body;
+}
+
+export function archivedVideoDownloadUrl(contentItemId: number): string {
+  return `${BASE}/knowledge/archive/${contentItemId}/download`;
+}
+
+export async function deleteArchivedItem(contentItemId: number): Promise<{ success: boolean }> {
+  return request(`/knowledge/archive/${contentItemId}`, { method: 'DELETE' });
 }
 
 // ---- Favorites ----

@@ -190,6 +190,75 @@ class Settings(BaseSettings):
     zhihu_state_path: str = "app/storage/zhihu_state.json"
     """知乎登录态存储路径（内容使用本机 DPAPI 保护）"""
 
+    # ===== YouTube 配置 =====
+    youtube_state_path: str = "app/storage/youtube_state.json"
+    """YouTube 登录态存储路径（cookie 使用本机 DPAPI 保护，不落明文）"""
+
+    youtube_user_data_dir: str = "app/storage/youtube_user_data"
+    """YouTube 专用 Chromium 持久化目录。
+
+    与抖音的 ``playwright_user_data`` **分开**：两个平台的 cookie 轮换策略不同，
+    共用一个 profile 会让任一方的退出登录清掉另一方。YouTube 只需要在
+    "看见私有内容"时使用这个会话，公开内容走匿名下载（见 media_policy）。
+    """
+
+    youtube_login_timeout_seconds: float = Field(default=600.0, ge=30.0, le=3600.0)
+    """等待用户在浏览器窗口完成 Google 登录的时限（秒）。Google 不允许自动化
+    填表，这一步必须由人完成，所以超时值取得比"扫码"更长。"""
+
+    youtube_enrichment_ttl_hours: float = Field(default=168.0, ge=1.0, le=2160.0)
+    """YouTube 时长补全的 TTL（小时）。
+
+    LL（赞过的视频）页面**不提供时长**（实测 C5），而 `duration=0` 会被判成图文
+    并走进图集分支，所以必须逐条补；TTL 用来保证同一批视频不会每次同步都重新打
+    YouTube（Y6：匿名会话约 300 视频/小时）。
+    """
+
+    youtube_enrichment_concurrency: int = Field(default=2, ge=1, le=4)
+    """时长补全的并发上限。匿名会话的速率限制很紧，2 路已经足够，再高会被限流。"""
+
+    # ===== 媒体归档（P4）=====
+    package_import_max_bytes: int = Field(default=4 * 1024 * 1024 * 1024, ge=1024 * 1024)
+    """知识库包导入的体积上限（解压后，默认 4 GiB）。
+
+    这是一个不可信输入的上限：包可能来自别处，先按体积拒绝，再谈解析。
+    """
+
+    media_archive_enabled: bool = False
+    """是否把原视频下载到本地归档。
+
+    默认关闭：RAG 只需要音频/字幕，视频文件是独立价值（离线观看、二次剪辑），
+    而一个 4K 视频就能吃掉几个 GB。用户在设置里显式打开才归档。
+    """
+
+    media_archive_dir: str = "app/storage/media_archive"
+    """归档根目录。数据库里只存相对路径，所以整个目录可以整体搬迁/导出。"""
+
+    media_archive_max_height: int = Field(default=1080, ge=240, le=2160)
+    """归档画质上限：超过这个高度的格式不会被选择。"""
+
+    media_archive_max_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=64 * 1024 * 1024)
+    """单文件体积上限（默认 2 GiB）。超过即拒绝，不会静默截断。"""
+
+    media_archive_quota_gb: float = Field(default=20.0, ge=1.0, le=2048.0)
+    """归档总量配额（GB）。超出后按最久未访问（LRU）清理。"""
+
+    youtube_prefer_subtitles: bool = True
+    """是否优先使用平台字幕而不是音频 ASR。
+
+    关掉它等于强制走付费 ASR——只在对字幕质量有疑虑时手动关闭，默认必须开着
+    （路线图 D3：免费的人工字幕优于付费语音识别）。
+    """
+
+    youtube_subtitle_languages: str = "zh-Hans,zh-CN,zh-Hant,zh-TW,en,ja"
+    """字幕语言优先级（逗号分隔，越靠前越优先）。
+
+    人工字幕与自动字幕各自按这个顺序找；找到人工字幕就不再考虑自动字幕。
+    """
+
+    youtube_enrichment_interval_seconds: float = Field(default=0.5, ge=0.0, le=10.0)
+    """每次时长补全之间的间隔（秒），对应官方建议的 5–10s 量级请求间隔的保守值。"""
+
     bilibili_max_concurrency: int = Field(default=3, ge=1, le=10)
     """Bilibili API 客户端最大并发限制（按事件循环存储的信号量，限定单次
     sync_from_bilibili() 调用自己的并发，不是跨进程的全局上限）"""

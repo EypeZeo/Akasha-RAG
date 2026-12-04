@@ -25,6 +25,7 @@
 | Douyin | Короткие видео и публикации с изображениями и текстом |
 | Bilibili | Видео |
 | Zhihu | Видео и текстово-графический контент, включая статьи и ответы |
+| YouTube | Видео (Посмотреть позже / Понравившиеся видео / собственные плейлисты; приоритет у субтитров, без них — распознавание речи) |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[Избранное Douyin]
         BILI[Избранное Bilibili]
         ZH[Избранное Zhihu]
+        YT[YouTube]
     end
     DY --> DL[Скачивание аудио<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[Доступные субтитры]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[Заметки-картинки<br/>Qwen-VL Vision]
     ZH --> TEXT[Текст страницы<br/>статьи / ответы / описания видео]
     DL --> ASR[Транскрипция<br/>DashScope ASR]
@@ -109,7 +114,9 @@ start.bat
 
 ## Порядок работы
 
-1. «Вход по QR-коду» → выберите Douyin, Bilibili или Zhihu и завершите предложенный вход (каждая платформа входит независимо)
+1. «Вход в платформу» → выберите Douyin, Bilibili, Zhihu или YouTube и завершите предложенный вход (каждая платформа входит независимо)
+   (первые три платформы — вход по QR-коду; для YouTube откроется окно браузера, где нужно самостоятельно войти в Google — инструмент не вводит логин и пароль за вас)
+   На экране входа в YouTube также можно импортировать действующий сеанс из локального браузера или файла `cookies.txt`.
 2. «Синхронизация» — подтянуть избранное (повторный клик принудительно пересобирает и показывает число добавленных/удалённых)
 3. «Загрузка» → бэкенд скачивает аудио или извлекает текст с картинок → транскрибирует → строит эмбеддинги (прогресс в реальном времени)
 4. Задавайте вопросы в панели чата; «Экспорт» формирует Word/Excel/Markdown/PPT/PDF из загруженного содержимого
@@ -161,6 +168,9 @@ backend/
 │     ├─ llm_service.py           чат DeepSeek + эмбеддинги DashScope
 │     ├─ rag_service.py           поиск + генерация
 │     ├─ knowledge_service.py     оркестрация конвейера загрузки
+│     ├─ media_archive_service.py архив исходных видео (yt-dlp) и LRU-очистка
+│     ├─ package_export_service.py / package_import_service.py  экспорт / проверка / импорт пакета базы знаний
+│     ├─ youtube/                 разбор страниц YouTube, клиент, извлечение основного текста
 │     ├─ worker.py                фоновая очередь загрузки
 │     ├─ export_worker.py         фоновая задача пакетного экспорта
 │     └─ batch_export_service.py / markdown_export.py   экспорт в разные форматы
@@ -205,6 +215,16 @@ version.txt                        единственный источник в�
 | GET | `/api/knowledge/export/batch/{task_id}` | Получить пакетный экспорт |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | Скачать пакетный экспорт |
 | POST | `/api/system/pick-directory` | Нативный выбор папки |
+| POST | `/api/auth/youtube/login/start` | Открыть окно браузера и начать вход в YouTube |
+| GET | `/api/auth/youtube/login/status` | Проверить статус входа в YouTube |
+| POST | `/api/auth/youtube/logout` | Выйти из YouTube |
+| POST | `/api/knowledge/archive/{content_item_id}` | Скачать и архивировать исходное видео (нужно включить в настройках) |
+| GET | `/api/knowledge/archive/stats` | Занятое место и квота архива |
+| POST | `/api/knowledge/package/export` | Экспортировать пакет базы знаний `.akasha` |
+| POST | `/api/knowledge/package/validate` | Проверить пакет базы знаний без изменений |
+| POST | `/api/knowledge/package/import` | Импортировать пакет базы знаний |
+| GET | `/api/settings/archive` | Прочитать настройки и расход медиаархива |
+| PUT | `/api/settings/archive` | Изменить переключатель архива / предел качества / квоту |
 | POST | `/api/chat/ask` | Задать вопрос |
 | POST | `/api/chat/ask/stream` | Задать потоковый вопрос |
 | GET | `/api/chat/sessions` | Получить список сессий |

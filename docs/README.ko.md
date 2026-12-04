@@ -25,6 +25,7 @@
 | 더우인 | 짧은 동영상, 이미지·텍스트 게시물 |
 | 빌리빌리 | 동영상 |
 | 즈후 | 동영상, 글·이미지 콘텐츠(문서, 답변 등) |
+| YouTube | 동영상(나중에 볼 동영상 / 좋아요 표시한 동영상 / 직접 만든 재생목록; 자막 우선, 자막이 없으면 음성 전사) |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[더우인 즐겨찾기]
         BILI[빌리빌리 즐겨찾기]
         ZH[즈후 즐겨찾기]
+        YT[YouTube]
     end
     DY --> DL[오디오 다운로드<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[사용 가능한 자막]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[이미지 노트<br/>Qwen-VL 비전]
     ZH --> TEXT[페이지 본문<br/>문서 / 답변 / 동영상 설명]
     DL --> ASR[전사<br/>DashScope ASR]
@@ -109,7 +114,9 @@ start.bat
 
 ## 사용 흐름
 
-1. "QR 로그인" → 더우인, 빌리빌리 또는 즈후를 선택하고 안내에 따라 로그인 완료 (각 플랫폼은 독립적으로 로그인)
+1. "플랫폼 로그인" → 더우인, 빌리빌리, 즈후 또는 YouTube 를 선택하고 안내에 따라 로그인 완료 (각 플랫폼은 독립적으로 로그인)
+   (앞의 세 플랫폼은 QR 스캔이고, YouTube 는 브라우저 창이 열리므로 그 안에서 직접 Google 로그인을 마쳐야 합니다 — 이 도구는 계정 비밀번호를 대신 입력하지 않습니다)
+   YouTube 로그인 화면에서 로컬 브라우저나 `cookies.txt` 파일의 기존 로그인 상태를 가져올 수도 있습니다.
 2. "동기화" 로 즐겨찾기를 가져옵니다 (이미 동기화했어도 다시 누르면 강제로 재수집하고 추가/삭제 개수를 표시)
 3. "입고" → 백엔드가 오디오 다운로드 또는 이미지 텍스트 추출 → 전사 → 임베딩 (진행률 실시간 표시)
 4. 오른쪽 대화 패널에서 질문; "내보내기" 로 입고된 내용을 Word/Excel/Markdown/PPT/PDF 로 생성
@@ -161,6 +168,9 @@ backend/
 │     ├─ llm_service.py           DeepSeek 대화 + DashScope 임베딩
 │     ├─ rag_service.py           검색 + 생성
 │     ├─ knowledge_service.py     입고 파이프라인 오케스트레이션
+│     ├─ media_archive_service.py 원본 동영상 아카이브(yt-dlp) 및 LRU 정리
+│     ├─ package_export_service.py / package_import_service.py  지식 베이스 패키지 내보내기 / 검증 / 가져오기
+│     ├─ youtube/                 YouTube 페이지 파싱, 클라이언트, 본문 추출기
 │     ├─ worker.py                입고 백그라운드 큐
 │     ├─ export_worker.py         일괄 내보내기 백그라운드 작업
 │     └─ batch_export_service.py / markdown_export.py   다중 형식 내보내기
@@ -205,6 +215,16 @@ version.txt                        버전 단일 출처 (release-please 가 관�
 | GET | `/api/knowledge/export/batch/{task_id}` | 일괄 내보내기 상태 조회 |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | 일괄 내보내기 다운로드 |
 | POST | `/api/system/pick-directory` | 네이티브 폴더 선택 |
+| POST | `/api/auth/youtube/login/start` | 브라우저 창을 열어 YouTube 로그인 시작 |
+| GET | `/api/auth/youtube/login/status` | YouTube 로그인 상태 조회 |
+| POST | `/api/auth/youtube/logout` | YouTube 로그아웃 |
+| POST | `/api/knowledge/archive/{content_item_id}` | 원본 동영상 다운로드 및 아카이브 (설정에서 활성화 필요) |
+| GET | `/api/knowledge/archive/stats` | 아카이브 용량과 할당량 |
+| POST | `/api/knowledge/package/export` | `.akasha` 지식 베이스 패키지 내보내기 |
+| POST | `/api/knowledge/package/validate` | 지식 베이스 패키지 읽기 전용 검증 |
+| POST | `/api/knowledge/package/import` | 지식 베이스 패키지 가져오기 |
+| GET | `/api/settings/archive` | 미디어 아카이브 설정과 사용량 조회 |
+| PUT | `/api/settings/archive` | 아카이브 스위치 / 화질 상한 / 할당량 수정 |
 | POST | `/api/chat/ask` | 대화 시작 |
 | POST | `/api/chat/ask/stream` | 스트리밍 대화 시작 |
 | GET | `/api/chat/sessions` | 대화 목록 조회 |

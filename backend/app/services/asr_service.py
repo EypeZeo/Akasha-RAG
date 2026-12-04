@@ -159,9 +159,64 @@ class ASRService:
         audio_path: Path,
         cancel_check: Callable[[], bool] | None = None,
     ) -> str:
-        """将音频转写为纯文本。"""
-        segments, _ = self.transcribe(audio_path, cancel_check=cancel_check)
-        return "\n".join(seg.text for seg in segments)
+        """将音频转写为纯文本。
+
+        超长音频会走 :meth:`transcribe_long_audio` 的分段路径；短音频行为与历史
+        实现逐字节一致。**所有调用方都应该走这个入口**，不要直接调 ``transcribe``
+        —— 否则长视频会重新变成"一到上限就整条失败"。
+        """
+        _segments, text = self.transcribe_long_audio(audio_path, cancel_check=cancel_check)
+        return text
+
+    def transcribe_long_audio(
+        self,
+        audio_path: Path,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[list[RawSegment], str]:
+        """转写可能超过体积上限的音频：超限时**分段**转写并拼接时间偏移。
+
+        这条路径是为长视频（YouTube 的一小时讲座、B 站的长分P）准备的：
+        底层接口是 16kHz 实时识别，单文件超过 ``asr_max_audio_size_mb`` 会直接被拒绝，
+        历史实现于是一到长视频就整条失败。
+
+        短音频走的是**原来的单次调用**，行为逐字节不变——这里没有引入新的默认路径，
+        只是给"本来注定失败"的输入多一条可走的路。
+        """
+        from app.services.media_service import MediaPipelineError, split_audio_for_asr
+
+        resolved = audio_path.resolve(strict=True)
+        max_bytes = int(settings.asr_max_audio_size_mb * 1024 * 1024)
+        if resolved.stat().st_size <= max_bytes:
+            return self.transcribe(resolved, cancel_check=cancel_check)
+
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="asr_split_", dir=resolved.parent) as work:
+            pieces = split_audio_for_asr(
+                resolved, max_bytes=max_bytes, work_dir=Path(work)
+            )
+            if len(pieces) < 2:
+                raise MediaPipelineError("长音频分段失败，未能拆出多个片段")
+            merged: list[RawSegment] = []
+            texts: list[str] = []
+            for number, (piece, offset) in enumerate(pieces, start=1):
+                if cancel_check is not None and cancel_check():
+                    raise RuntimeError("长音频转写已取消")
+                logger.info("长音频分段转写: 第 %d/%d 段（起始 %.1fs）", number, len(pieces), offset)
+                segments, text = self.transcribe(piece, cancel_check=cancel_check)
+                shift_ms = int(offset * 1000)
+                for segment in segments:
+                    merged.append(
+                        RawSegment(
+                            text=segment.text,
+                            start_ms=segment.start_ms + shift_ms,
+                            end_ms=segment.end_ms + shift_ms,
+                            lang=getattr(segment, "lang", ""),
+                        )
+                    )
+                if text.strip():
+                    texts.append(text.strip())
+        return merged, "\n".join(texts)
 
 
 asr_service = ASRService()

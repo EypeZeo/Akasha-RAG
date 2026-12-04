@@ -24,6 +24,11 @@ from yt_dlp import YoutubeDL
 from app.core.config import settings
 from app.core.network import detect_network_proxy
 from app.core.secure_storage import read_json
+from app.services.media_policy import (
+    DEFAULT_MAX_MEDIA_BYTES,
+    DEFAULT_USER_AGENT,
+    media_policy_for,
+)
 
 logger = logging.getLogger(__name__)
 _cookie_lock = threading.Lock()
@@ -33,11 +38,9 @@ _browser_semaphore = threading.BoundedSemaphore(
 )  # 浏览器兜底解析/下载并发上限（每路一个 headless Chromium）
 _cache_lock = threading.RLock()
 _active_items: dict[str, tuple[threading.RLock, int]] = {}
-DOUYIN_REFERER = "https://www.douyin.com/"
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+#: 兼容别名：UA 与体积上限的唯一来源是 ``media_policy``，此处只保留历史名字，
+#: 避免既有测试和外部调用点在本次改动里被动炸掉。
+USER_AGENT = DEFAULT_USER_AGENT
 PROTECTED_CACHE_FILENAMES = {"douyin_cookies.txt", ".gitkeep", "README.md"}
 
 
@@ -202,7 +205,7 @@ def _run_media_tool(command: list[str], timeout: float) -> subprocess.CompletedP
 
 
 _MEDIA_EXTENSIONS = {".aac", ".m4a", ".mp3", ".mp4", ".ogg", ".wav", ".webm"}
-_MAX_MEDIA_BYTES = 256 * 1048576
+_MAX_MEDIA_BYTES = DEFAULT_MAX_MEDIA_BYTES
 _MAX_MEDIA_DOWNLOAD_SECONDS = 240
 
 
@@ -342,6 +345,78 @@ def _transcode(source: Path, destination: Path, ffmpeg: str) -> None:
         raise MediaPipelineError(f"ffmpeg 音频转码失败: {result.stderr[-400:]}")
 
 
+def probe_audio_duration_seconds(audio_path: Path, ffmpeg: str | None = None) -> float | None:
+    """读音频总时长（秒）。读不到返回 ``None``，调用方据此决定"能不能分段"。
+
+    ffmpeg 没有 ffprobe 那样的结构化输出，但 ``-i`` 的 stderr 里固定有
+    ``Duration: HH:MM:SS.ss``；这是 ffmpeg 自身稳定的诊断格式。
+    """
+    ffmpeg = ffmpeg or _resolve_ffmpeg_path()
+    try:
+        result = _run_media_tool([ffmpeg, "-hide_banner", "-i", str(audio_path)], timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("读取音频时长失败: %s", exc)
+        return None
+    text = f"{result.stderr or ''}"
+    match = re.search(r"Duration:\s*(\d+):(\d{2}):(\d{2})\.(\d{2})", text)
+    if not match:
+        return None
+    hours, minutes, seconds, centis = (int(part) for part in match.groups())
+    total = hours * 3600 + minutes * 60 + seconds + centis / 100
+    return total if total > 0 else None
+
+
+def split_audio_for_asr(
+    audio_path: Path,
+    *,
+    max_bytes: int,
+    work_dir: Path,
+    min_segment_seconds: float = 60.0,
+) -> list[tuple[Path, float]]:
+    """把超限音频切成若干份 mp3，返回 ``[(文件, 起始秒)]``（按时间顺序）。
+
+    为什么要按**体积**而不是固定时长切：ASR 的上限就是体积（``asr_max_audio_size_mb``），
+    固定切 10 分钟在低码率上仍然超限、在高码率上切得过碎。这里先按时长/体积算出
+    份数，再均分时长，保证每一份都显著小于上限。
+
+    :raises MediaPipelineError: 读不到时长，或 ffmpeg 切分失败
+    """
+    size = audio_path.stat().st_size
+    if size <= max_bytes:
+        return [(audio_path, 0.0)]
+    ffmpeg = _resolve_ffmpeg_path()
+    duration = probe_audio_duration_seconds(audio_path, ffmpeg)
+    if not duration:
+        raise MediaPipelineError("音频超过 ASR 体积上限，且无法读取时长，无法分段转写")
+    pieces = max(2, math.ceil(size / max_bytes))
+    segment_seconds = max(min_segment_seconds, math.ceil(duration / pieces))
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    outputs: list[tuple[Path, float]] = []
+    start = 0.0
+    index = 0
+    while start < duration:
+        target = work_dir / f"asr_part_{index:03d}.mp3"
+        command = [
+            ffmpeg, "-nostdin", "-loglevel", "error", "-y",
+            "-ss", f"{start:.3f}", "-t", f"{segment_seconds:.3f}",
+            "-i", str(audio_path),
+            # 统一成 ASR 要求的 16kHz 单声道，避免 -c copy 在 mp3 帧边界上切出坏包。
+            "-ac", "1", "-ar", "16000", "-vn", str(target),
+        ]
+        result = _run_media_tool(command, timeout=max(60, int(segment_seconds * 4)))
+        if result.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+            raise MediaPipelineError(f"音频分段失败（第 {index + 1} 段）")
+        outputs.append((target, start))
+        start += segment_seconds
+        index += 1
+        if index >= pieces:
+            break
+    if len(outputs) < 2:
+        raise MediaPipelineError("音频分段结果异常（只有一段）")
+    return outputs
+
+
 def transcode_audio_to_mp3(source: Path, destination: Path) -> None:
     """Convert provider audio to the single ASR-safe cache format."""
     ffmpeg = _resolve_ffmpeg_path()
@@ -362,10 +437,13 @@ class _YDLLogger:
 
 def _extract_media(video_url: str, options: dict) -> None:
     started = time.monotonic()
+    # 体积上限随策略走（options 会整体序列化交给子进程），不再固定读模块常量：
+    # 否则 YouTube 这类可单独调小上限的平台拿不到自己的预算。
+    max_bytes = options.get("max_filesize") or _MAX_MEDIA_BYTES
 
     def check_download_budget(progress):
         if (time.monotonic() - started > _MAX_MEDIA_DOWNLOAD_SECONDS
-                or progress.get("downloaded_bytes", 0) > _MAX_MEDIA_BYTES):
+                or progress.get("downloaded_bytes", 0) > max_bytes):
             raise MediaPipelineError("媒体下载超过时间或体积上限，请稍后重试")
 
     with YoutubeDL({**options, "logger": _YDLLogger(), "progress_hooks": [check_download_budget]}) as ydl:
@@ -422,27 +500,34 @@ def _run_ytdlp(video_url: str, options: dict, cancel_check: Callable[[], bool] |
 
 def _download_raw(
     video_url: str, item_id: str, work_dir: Path, ffmpeg: str,
-    *, cancel_check: Callable[[], bool] | None = None,
+    *, platform: str, cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
-    host = urlsplit(video_url).hostname or ""
-    is_douyin = host == "douyin.com" or host.endswith(".douyin.com")
+    # 平台行为由 ``media_policy`` 声明，**不再按域名猜平台**：按域名判断会让
+    # 任何 CDN 域名上的内容被当成抖音去读抖音登录态，也会让新平台无法表达自己
+    # 的 Referer / cookie 边界。未声明策略的平台拿到的是「匿名普通 HTTPS 请求」。
+    policy = media_policy_for(platform)
+    headers = {"User-Agent": policy.resolved_user_agent}
+    if policy.referer:
+        headers["Referer"] = policy.referer
     options = {
         "outtmpl": str(work_dir / "raw.%(ext)s"), "format": "bestaudio/best",
         "noplaylist": True, "quiet": True, "noprogress": True, "no_warnings": True,
         "retries": 2, "extractor_retries": 1,
         "fragment_retries": 2, "skip_unavailable_fragments": False,
         "cachedir": False, "socket_timeout": 20, "ffmpeg_location": ffmpeg,
-        "http_headers": {"Referer": DOUYIN_REFERER, "User-Agent": USER_AGENT},
+        "http_headers": headers,
     }
+    if policy.extractor_args:
+        options["extractor_args"] = {key: dict(value) for key, value in policy.extractor_args.items()}
     if proxy := detect_network_proxy():
         options["proxy"] = proxy
         logger.info("媒体下载使用本机代理（地址已隐藏）")
-    if is_douyin:
+    if policy.playwright_cookie_state:
         try:
             options["cookiefile"] = str(_export_cookiefile(work_dir / "cookies.txt"))
         except MediaPipelineError:
             logger.warning("作品 %s 缺少可用登录状态", item_id)
-    options["max_filesize"] = _MAX_MEDIA_BYTES
+    options["max_filesize"] = policy.resolved_max_bytes
 
     # 阶段 1：yt-dlp 直连探测/下载 —— 串行（反爬敏感，单次 2~3s）
     primary_error = None
@@ -452,7 +537,7 @@ def _download_raw(
         except MediaDownloadCancelled:
             raise
         except Exception as exc:
-            if not is_douyin:
+            if policy.browser_resolver != "douyin":
                 raise MediaPipelineError(f"音频下载失败 [{item_id}]") from exc
             primary_error = exc
 
@@ -518,24 +603,67 @@ def _download_raw(
     return files[0]
 
 
+_CACHE_KEY_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+#: 平台标识允许下划线：注册表对 id 没有字符约束，缓存键也不解析回平台，因此这里
+#: 只拒绝会破坏文件名的字符，不去发明一条注册表本身并不存在的命名规则。
+_PLATFORM_KEY_RE = re.compile(r"[a-z0-9_]{1,32}")
+
+
+def audio_cache_key(platform: str | None, platform_item_id: str) -> str:
+    """音频缓存与租约的唯一键：``{platform}_{item_id}``。
+
+    历史实现是裸的 ``{item_id}.mp3``：YouTube 的 11 位 id 与抖音/知乎的 id 一旦
+    相同，就会**命中别人的音频缓存**并拿它去做 ASR，全程不报错。加平台前缀把
+    这类静默串台变成结构上不可能。``platform`` 为空时退回裸 id，兼容既有调用点。
+    """
+    item = (platform_item_id or "").strip()
+    if not _CACHE_KEY_RE.fullmatch(item):
+        raise MediaPipelineError("无效的音频缓存键")
+    key = (platform or "").strip().lower()
+    if not key:
+        return item
+    if not _PLATFORM_KEY_RE.fullmatch(key):
+        raise MediaPipelineError("无效的平台标识")
+    return f"{key}_{item}"
+
+
+def _audio_cache_target(audio_dir: Path, policy, platform_item_id: str) -> Path:
+    return audio_dir / f"{audio_cache_key(policy.platform, platform_item_id)}.mp3"
+
+
 def download_audio(
-    video_url: str, platform_item_id: str, *, cancel_check: Callable[[], bool] | None = None,
+    video_url: str, platform_item_id: str, *,
+    platform: str = "", cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
-    with audio_cache_lease(platform_item_id):
+    """下载并转码为 mp3，按 ``{platform}_{item_id}`` 命名缓存。
+
+    :param platform: 平台 id（决定下载策略与缓存命名空间）；空串走通用策略。
+    """
+    policy = media_policy_for(platform)
+    lease_key = audio_cache_key(platform, platform_item_id)
+    with audio_cache_lease(lease_key):
         _check_cancelled(cancel_check)
         audio_dir = _get_audio_cache_dir()
         ffmpeg = _resolve_ffmpeg_path()
-        target = audio_dir / f"{platform_item_id}.mp3"
+        target = _audio_cache_target(audio_dir, policy, platform_item_id)
         if _valid_mp3(target, ffmpeg):
             target.touch()
-            logger.info("命中音频缓存 [%s]: %d bytes", platform_item_id, target.stat().st_size)
+            logger.info("命中音频缓存 [%s]: %d bytes", lease_key, target.stat().st_size)
             return target
+        # 历史缓存文件名（无平台前缀）只在策略显式允许时复用：新平台若也去认领
+        # 这些裸 id 文件，就会重新引入串台问题。
+        legacy_mp3 = audio_dir / f"{platform_item_id}.mp3"
+        if policy.legacy_audio_cache and _valid_mp3(legacy_mp3, ffmpeg):
+            legacy_mp3.touch()
+            logger.info("命中历史音频缓存 [%s]: %d bytes", platform_item_id, legacy_mp3.stat().st_size)
+            return legacy_mp3
         started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix=f"download_{platform_item_id}_", dir=audio_dir) as work:
             work_dir = Path(work)
             legacy_wav = audio_dir / f"{platform_item_id}.wav"
-            source = legacy_wav if legacy_wav.is_file() else _download_raw(
-                video_url, platform_item_id, work_dir, ffmpeg, cancel_check=cancel_check)
+            source = legacy_wav if (policy.legacy_audio_cache and legacy_wav.is_file()) else _download_raw(
+                video_url, platform_item_id, work_dir, ffmpeg,
+                platform=platform, cancel_check=cancel_check)
             _check_cancelled(cancel_check)
             temporary_mp3 = work_dir / "audio.mp3"
             _transcode(source, temporary_mp3, ffmpeg)
@@ -543,7 +671,7 @@ def download_audio(
             temporary_mp3.replace(target)
             if source == legacy_wav:
                 legacy_wav.unlink(missing_ok=True)
-        logger.info("音频就绪 [%s]: %d bytes, %.2f 秒", platform_item_id,
+        logger.info("音频就绪 [%s]: %d bytes, %.2f 秒", lease_key,
                     target.stat().st_size, time.monotonic() - started)
         return target
 
@@ -573,6 +701,21 @@ def get_audio_cache_stats() -> dict:
             "audio_files": audio, "temp_files": temporary}
 
 
+def _active_cache_stems() -> set[str]:
+    """正在使用中的缓存文件名主干（含平台前缀与裸 id 两种历史形态）。
+
+    租约键现在是 ``{platform}_{item_id}``，但**历史缓存文件**仍叫 ``{item_id}.mp3``。
+    清理器必须同时保护这两种名字，否则会把一个正在被 ASR 读取的老文件删掉。
+    """
+    stems: set[str] = set()
+    for key in _active_items:
+        stems.add(key)
+        _, _, tail = key.partition("_")
+        if tail and tail != key:
+            stems.add(tail)
+    return stems
+
+
 def clean_audio_cache(max_age_hours: float | None = None, max_size_mb: float | None = None) -> dict:
     age_limit = settings.audio_cache_retention_hours if max_age_hours is None else max_age_hours
     size_limit = settings.audio_cache_max_size_mb if max_size_mb is None else max_size_mb
@@ -587,7 +730,10 @@ def clean_audio_cache(max_age_hours: float | None = None, max_size_mb: float | N
             if path.name in PROTECTED_CACHE_FILENAMES:
                 continue
             if path.is_dir():
-                match = re.fullmatch(r"download_([0-9]{1,32})_[a-zA-Z0-9_-]+", path.name)
+                # 临时目录名是 ``download_{item_id}_{8 位随机}``。item_id 不再假定为
+                # 纯数字：YouTube 的 id 是 base64url 串（含字母），旧正则会把它们
+                # 全部漏掉，导致中断残留永远不被回收。
+                match = re.fullmatch(r"download_([A-Za-z0-9_-]{1,120})_[a-z0-9]{1,12}", path.name)
                 # Recover only our abandoned work dirs, never a linked or active
                 # directory. Resolve containment before any recursive deletion.
                 if (not match or match[1] in _active_items or path.is_symlink()
@@ -608,8 +754,9 @@ def clean_audio_cache(max_age_hours: float | None = None, max_size_mb: float | N
                 continue
             try:
                 stat = path.stat()
-                if any(path.name == f"{item}.mp3" or path.name == f"{item}.wav"
-                       or path.name.startswith(f"{item}_raw.") for item in _active_items):
+                active_stems = _active_cache_stems()
+                if any(path.name == f"{stem}.mp3" or path.name == f"{stem}.wav"
+                       or path.name.startswith(f"{stem}_raw.") for stem in active_stems):
                     protected_bytes += stat.st_size
                     continue
                 age = now - stat.st_mtime

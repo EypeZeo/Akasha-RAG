@@ -25,6 +25,7 @@
 | Douyin | छोटे वीडियो और चित्र-टेक्स्ट पोस्ट |
 | Bilibili | वीडियो |
 | Zhihu | वीडियो और लेखों व उत्तरों सहित टेक्स्ट/चित्र सामग्री |
+| YouTube | वीडियो (बाद में देखें / पसंद किए गए वीडियो / अपनी बनाई प्लेलिस्ट; पहले सबटाइटल, सबटाइटल न हों तो वाक् ट्रांसक्रिप्शन) |
 
 ```mermaid
 flowchart LR
@@ -32,9 +33,13 @@ flowchart LR
         DY[Douyin पसंदीदा]
         BILI[Bilibili पसंदीदा]
         ZH[Zhihu पसंदीदा]
+        YT[YouTube]
     end
     DY --> DL[ऑडियो डाउनलोड<br/>yt-dlp]
     BILI --> DL
+    YT --> CAP[उपलब्ध उपशीर्षक]
+    CAP --> CHUNK
+    YT -.-> DL
     DY --> IMG[इमेज नोट<br/>Qwen-VL विज़न]
     ZH --> TEXT[पेज टेक्स्ट<br/>लेख / उत्तर / वीडियो विवरण]
     DL --> ASR[ट्रांसक्रिप्शन<br/>DashScope ASR]
@@ -109,7 +114,9 @@ start.bat
 
 ## कार्यप्रवाह
 
-1. "QR से लॉगिन" → Douyin, Bilibili या Zhihu चुनें और बताए गए लॉगिन चरण पूरे करें (हर प्लेटफ़ॉर्म अलग-अलग लॉगिन होता है)
+1. "प्लेटफ़ॉर्म लॉगिन" → Douyin, Bilibili, Zhihu या YouTube चुनें और बताए गए लॉगिन चरण पूरे करें (हर प्लेटफ़ॉर्म अलग-अलग लॉगिन होता है)
+   (पहले तीन प्लेटफ़ॉर्म QR से लॉगिन होते हैं; YouTube के लिए ब्राउज़र विंडो खुलेगी, जिसमें आपको स्वयं Google लॉगिन पूरा करना होगा — यह टूल आपकी जगह खाता-पासवर्ड नहीं भरता)
+   YouTube के लॉगिन पृष्ठ पर स्थानीय ब्राउज़र या `cookies.txt` फ़ाइल से मौजूदा सत्र भी आयात किया जा सकता है।
 2. "सिंक" से पसंदीदा लाएँ (दोबारा क्लिक करने पर नए सिरे से स्क्रैप होता है और जोड़े/हटाए गए की संख्या दिखती है)
 3. "इनजेस्ट" → बैकएंड ऑडियो डाउनलोड करता है या इमेज टेक्स्ट निकालता है → ट्रांसक्राइब → एम्बेड (लाइव प्रगति)
 4. चैट पैनल में प्रश्न पूछें; "एक्सपोर्ट" इनजेस्ट की गई सामग्री से Word/Excel/Markdown/PPT/PDF बनाता है
@@ -161,6 +168,9 @@ backend/
 │     ├─ llm_service.py           DeepSeek चैट + DashScope एम्बेडिंग
 │     ├─ rag_service.py           पुनर्प्राप्ति + जनरेशन
 │     ├─ knowledge_service.py     इनजेस्ट पाइपलाइन ऑर्केस्ट्रेशन
+│     ├─ media_archive_service.py मूल वीडियो संग्रह (yt-dlp) और LRU सफ़ाई
+│     ├─ package_export_service.py / package_import_service.py  नॉलेज बेस पैकेज एक्सपोर्ट / सत्यापन / इम्पोर्ट
+│     ├─ youtube/                 YouTube पेज पार्सिंग, क्लाइंट, बॉडी एक्सट्रैक्टर
 │     ├─ worker.py                इनजेस्ट बैकग्राउंड क्यू
 │     ├─ export_worker.py         बैच-एक्सपोर्ट बैकग्राउंड टास्क
 │     └─ batch_export_service.py / markdown_export.py   मल्टी-फ़ॉर्मैट एक्सपोर्ट
@@ -205,6 +215,16 @@ version.txt                        संस्करण का एकल स्
 | GET | `/api/knowledge/export/batch/{task_id}` | बैच एक्सपोर्ट स्थिति प्राप्त करें |
 | GET | `/api/knowledge/export/batch/{task_id}/download` | बैच एक्सपोर्ट डाउनलोड करें |
 | POST | `/api/system/pick-directory` | नेटिव फ़ोल्डर चयन |
+| POST | `/api/auth/youtube/login/start` | ब्राउज़र विंडो खोलकर YouTube लॉगिन शुरू करें |
+| GET | `/api/auth/youtube/login/status` | YouTube लॉगिन स्थिति जाँचें |
+| POST | `/api/auth/youtube/logout` | YouTube से लॉगआउट करें |
+| POST | `/api/knowledge/archive/{content_item_id}` | मूल वीडियो डाउनलोड और संग्रहित करें (सेटिंग्स में चालू करना ज़रूरी) |
+| GET | `/api/knowledge/archive/stats` | संग्रह का उपयोग और कोटा |
+| POST | `/api/knowledge/package/export` | `.akasha` नॉलेज बेस पैकेज एक्सपोर्ट करें |
+| POST | `/api/knowledge/package/validate` | नॉलेज बेस पैकेज का केवल-पढ़ने वाला सत्यापन |
+| POST | `/api/knowledge/package/import` | नॉलेज बेस पैकेज इम्पोर्ट करें |
+| GET | `/api/settings/archive` | मीडिया संग्रह सेटिंग्स और उपयोग पढ़ें |
+| PUT | `/api/settings/archive` | संग्रह स्विच / गुणवत्ता सीमा / कोटा बदलें |
 | POST | `/api/chat/ask` | प्रश्न पूछें |
 | POST | `/api/chat/ask/stream` | स्ट्रीमिंग प्रश्न पूछें |
 | GET | `/api/chat/sessions` | चैट सत्र सूची प्राप्त करें |

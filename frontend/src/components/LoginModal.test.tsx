@@ -17,6 +17,7 @@ const platformStatus = (loggedIn: api.PlatformKind[] = []): api.PlatformInfo[] =
   { platform: 'douyin', name: 'Douyin', is_logged_in: loggedIn.includes('douyin'), status: 'idle' },
   { platform: 'bilibili', name: 'Bilibili', is_logged_in: loggedIn.includes('bilibili'), status: 'idle' },
   { platform: 'zhihu', name: 'Zhihu', is_logged_in: loggedIn.includes('zhihu'), status: 'idle' },
+  { platform: 'youtube', name: 'YouTube', is_logged_in: loggedIn.includes('youtube'), status: 'idle' },
 ];
 
 function setup(initialPlatform: api.PlatformKind = 'douyin', onClose = vi.fn(), onSuccess = vi.fn()) {
@@ -43,6 +44,12 @@ describe('LoginModal', () => {
     vi.mocked(api.zhihuLoginStart).mockResolvedValue({ success: true, status: 'pending', message: 'waiting' });
     vi.mocked(api.loginCancel).mockResolvedValue({ success: true, message: '', status: 'idle' });
     vi.mocked(api.zhihuLoginCancel).mockResolvedValue({ success: true, message: '', status: 'idle' });
+    vi.mocked(api.youtubeLoginStart).mockResolvedValue({ success: true, message: 'waiting', status: 'pending' });
+    vi.mocked(api.youtubeLoginCancel).mockResolvedValue({ success: true, message: '', status: 'idle' });
+    vi.mocked(api.youtubeWindowShow).mockResolvedValue({ success: true, message: 'shown' });
+    vi.mocked(api.getYoutubeBrowserSources).mockResolvedValue({
+      success: true, browsers: [{ id: 'chrome', label: 'Chrome', installed: true }],
+    });
   });
 
   it('waits for platform status before starting the default QR flow', async () => {
@@ -74,7 +81,7 @@ describe('LoginModal', () => {
   });
 
   it('does not generate a QR code when every platform is already logged in', async () => {
-    vi.mocked(api.listPlatforms).mockResolvedValue({ success: true, platforms: platformStatus(['douyin', 'bilibili', 'zhihu']) });
+    vi.mocked(api.listPlatforms).mockResolvedValue({ success: true, platforms: platformStatus(['douyin', 'bilibili', 'zhihu', 'youtube']) });
     setup();
 
     await waitFor(() => expect(screen.getByText(TRANSLATIONS.en.allPlatformsLoggedIn)).toBeTruthy());
@@ -84,6 +91,72 @@ describe('LoginModal', () => {
     expect(screen.getByRole('button', { name: TRANSLATIONS.en.platformDouyin })).toHaveProperty('disabled', true);
     expect(screen.getByRole('button', { name: TRANSLATIONS.en.platformBilibili })).toHaveProperty('disabled', true);
     expect(screen.getByRole('button', { name: TRANSLATIONS.en.platformZhihu })).toHaveProperty('disabled', true);
+  });
+
+  it('never opens a browser window just by selecting the YouTube tab', async () => {
+    setup('youtube');
+
+    // 登录窗口由用户点击后才打开：选中标签页不该弹窗。
+    await waitFor(() => expect(screen.getByRole('button', { name: TRANSLATIONS.en.platformYoutube })).toBeTruthy());
+    expect(api.youtubeLoginStart).not.toHaveBeenCalled();
+    expect(api.youtubeLoginStatus).not.toHaveBeenCalled();
+    expect(screen.getAllByText(TRANSLATIONS.en.youtubeLoginHint).length).toBeGreaterThan(0);
+  });
+
+  it('starts the YouTube browser login only after the user clicks the button', async () => {
+    setup('youtube');
+
+    const start = await screen.findByRole('button', { name: TRANSLATIONS.en.loginYoutube });
+    await userEvent.click(start);
+
+    await waitFor(() => expect(api.youtubeLoginStart).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getAllByText(TRANSLATIONS.en.youtubeWaitingLogin).length).toBeGreaterThan(0));
+  });
+
+  it('imports a cookies.txt file and reports success', async () => {
+    vi.mocked(api.youtubeImportCookies).mockResolvedValue({
+      success: true, message: 'ok', status: 'logged_in',
+    });
+    render(
+      <I18nProvider>
+        <LoginModal onClose={vi.fn()} onSuccess={vi.fn()} initialPlatform="youtube" />
+      </I18nProvider>,
+    );
+
+    // Dialog 渲染在 portal 里，所以查 document 而不是 render 返回的 container。
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    const file = new File(['# Netscape HTTP Cookie File\n'], 'cookies.txt', { type: 'text/plain' });
+    await userEvent.upload(input, file);
+
+    await waitFor(() => expect(api.youtubeImportCookies).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.youtubeImportCookies).mock.calls[0][0]).toContain('Netscape');
+    // 导入成功后 loginCompleted 为真，面板整体收起，只剩标题——所以断言标题。
+    await waitFor(() =>
+      expect(screen.getAllByText(TRANSLATIONS.en.youtubeLoginSuccess).length).toBeGreaterThan(0),
+    );
+  });
+
+  it('imports from a detected local browser and reports backend failures verbatim', async () => {
+    vi.mocked(api.importYoutubeFromBrowser).mockResolvedValue({
+      success: false,
+      message: '该浏览器启用了 App-Bound Encryption，外部工具无法解密 cookie。',
+      status: 'idle',
+    });
+    render(
+      <I18nProvider>
+        <LoginModal onClose={vi.fn()} onSuccess={vi.fn()} initialPlatform="youtube" />
+      </I18nProvider>,
+    );
+
+    const chrome = await screen.findByRole('button', { name: 'Chrome' });
+    await userEvent.click(chrome);
+
+    await waitFor(() => expect(api.importYoutubeFromBrowser).toHaveBeenCalledWith('chrome'));
+    // 后端把失败原因分好类了，前端不要二次翻译，原样展示
+    await waitFor(() =>
+      expect(screen.getAllByText(/App-Bound Encryption/).length).toBeGreaterThan(0),
+    );
   });
 
   it('ignores a late Zhihu QR response after switching platforms', async () => {
